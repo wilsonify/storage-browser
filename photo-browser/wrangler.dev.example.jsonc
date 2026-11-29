@@ -1,0 +1,30 @@
+{
+  "name": "photo-browser-dev",
+  "main": "./src/dev-entry.mjs",
+  "compatibility_date": "2025-09-24",
+  "compatibility_flags": ["nodejs_compat"],
+  "alias": {
+    "@aws-sdk/xml-builder": "@aws-sdk/xml-builder/dist-cjs/index.js"
+  },
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS",
+    "run_worker_first": true
+  },
+  "vars": {
+    "PHOTO_BROWSER_BUCKET": "",
+    "ALLOWED_BUCKETS": "",
+    "AWS_REGION": "us-east-1",
+    "S3_ENDPOINT": "",
+    "PAGE_SIZE": "48",
+    "METADATA_PREFIX": ".photo-browser/",
+    "THUMB_PREFIX": ""
+  },
+  "dev": {
+    "port": 8787,
+    "ip": "127.0.0.1"
+  },
+  "observability": {
+    "enabled": true
+  }
+}

@@ -34,8 +34,9 @@ export function call(handler, path, { env = baseEnv(), token = "test-token", met
   return handler.fetch(request, env, { waitUntil() {} });
 }
 
-export function authenticatedAs(claims = { sub: "user-1", email: "user@example.com" }) {
-  return async () => ({ ok: true, claims });
+export function authenticatedAs(claims = null) {
+  const resolved = claims ?? { sub: "user-1", email: "user@example.com" };
+  return async () => ({ ok: true, claims: resolved });
 }
 
 /** Records presigner calls and returns an unmistakably fake, absolute S3 URL. */

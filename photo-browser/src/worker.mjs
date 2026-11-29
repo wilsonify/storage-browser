@@ -326,6 +326,7 @@ const IMAGE_STATUS_MESSAGES = {
   [INSPECTION_STATUS.complete]: "Read from the image header (first 128 KiB of the file).",
   [INSPECTION_STATUS.absent]: "The header was read in full; this file carries no embedded EXIF metadata.",
   [INSPECTION_STATUS.truncated]: "Not fully inspected: only the first 128 KiB of the file was read, so fields below may be incomplete.",
+  [INSPECTION_STATUS.malformed]: "The file was read in full, but its embedded metadata is incomplete or could not be parsed.",
   [INSPECTION_STATUS.unsupported]: "Embedded metadata is not inspected for this file type.",
 };
 

@@ -1,3 +1,5 @@
+.scannerwork/
+
 # Logs
 logs
 *.log
@@ -52,3 +54,4 @@ photo-browser/wrangler.e2e.jsonc
 # photo-browser coverage report, benchmark output and dry-run bundles (regenerated)
 photo-browser/coverage/
 photo-browser/.wrangler/
+

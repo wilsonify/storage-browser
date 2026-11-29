@@ -184,7 +184,7 @@ export function nextCursorOf(folders, files) {
   if (folders.length) candidates.push(folders[folders.length - 1].prefix);
   if (files.length) candidates.push(files[files.length - 1].key);
   if (!candidates.length) return null;
-  return candidates.sort()[candidates.length - 1];
+  return candidates.sort((left, right) => (left < right ? -1 : left > right ? 1 : 0))[candidates.length - 1];
 }
 
 export class S3Adapter {

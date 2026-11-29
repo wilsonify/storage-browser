@@ -8,6 +8,7 @@ import {
   authenticatedAs,
   baseEnv,
   buildJpeg,
+  buildLateExifJpeg,
   buildPng,
   buildTiff,
   buildTruncatedJpeg,
@@ -196,10 +197,13 @@ test("a photo page separates S3 object metadata from image metadata", async () =
   assert.match(body, /rel="next"/);
 });
 
-test("absent, truncated and unsupported image metadata each render differently", async () => {
+test("absent, truncated, malformed and unsupported image metadata each render differently", async () => {
   const objects = [
     imageObject("photos/no-exif.jpg", buildJpeg({ width: 640, height: 480 })),
+    // A damaged 13-byte file: the whole object was read, so this is malformed.
     imageObject("photos/cut.jpg", buildTruncatedJpeg()),
+    // Larger than the 128 KiB window, with EXIF past it: genuinely truncated.
+    imageObject("photos/big-window.JPG", buildLateExifJpeg()),
     imageObject("photos/scan.pdf", new TextEncoder().encode("%PDF-1.7"), { contentType: "application/pdf" }),
   ];
   const agent = build({ objects });
@@ -209,9 +213,15 @@ test("absent, truncated and unsupported image metadata each render differently",
   assert.match(absent, /carries no embedded EXIF metadata/);
   assert.match(absent, /640 px/);
 
-  const truncated = await (await call(agent.handler, "/photo?key=photos%2Fcut.jpg", { env })).text();
+  const malformed = await (await call(agent.handler, "/photo?key=photos%2Fcut.jpg", { env })).text();
+  assert.match(malformed, /read in full, but its embedded metadata is incomplete/);
+  assert.match(malformed, /status-malformed/);
+  assert.doesNotMatch(malformed, /Not fully inspected/);
+
+  const truncated = await (await call(agent.handler, "/photo?key=photos%2Fbig-window.JPG", { env })).text();
   assert.match(truncated, /Not fully inspected/);
   assert.match(truncated, /status-truncated/);
+  assert.doesNotMatch(truncated, /Nikon/);
 
   const unsupported = await (await call(agent.handler, "/photo?key=photos%2Fscan.pdf", { env })).text();
   assert.match(unsupported, /not inspected for this file type/);

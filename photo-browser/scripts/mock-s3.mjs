@@ -104,7 +104,7 @@ function canonicalHeadersFor(signedHeaders, headers) {
 
 function amzDateToEpoch(amzDate) {
   const match = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/.exec(amzDate || "");
-  if (!match) return NaN;
+  if (!match) return Number.NaN;
   return Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3]), Number(match[4]), Number(match[5]), Number(match[6]));
 }
 

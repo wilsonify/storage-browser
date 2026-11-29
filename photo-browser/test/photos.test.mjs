@@ -201,7 +201,8 @@ test("sorting is applied to the loaded page only", () => {
   assert.deepEqual(sortFiles(files, "name", "asc").map((item) => item.name), ["a.jpg", "b.jpg", "c.jpg"]);
   assert.deepEqual(sortFiles(files, "name", "desc").map((item) => item.name), ["c.jpg", "b.jpg", "a.jpg"]);
   assert.deepEqual(sortFiles(files, "size", "asc").map((item) => item.size), [100, 200, 300]);
-  assert.deepEqual(sortFiles(files, "modified", "desc").map((item) => item.name), ["a.jpg", "c.jpg", "b.jpg"]);
+  assert.deepEqual(sortFiles(files, "modified", "asc").map((item) => item.name), ["a.jpg", "c.jpg", "b.jpg"]);
+  assert.deepEqual(sortFiles(files, "modified", "desc").map((item) => item.name), ["b.jpg", "c.jpg", "a.jpg"]);
   assert.deepEqual(files.map((item) => item.name), ["b.jpg", "a.jpg", "c.jpg"], "the input array is not mutated");
 });
 

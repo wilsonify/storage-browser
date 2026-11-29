@@ -323,6 +323,27 @@ export function buildTruncatedJpeg() {
   return new Uint8Array([0xff, 0xd8, 0xff, 0xe1, 0x7f, 0xff, 0x45, 0x78, 0x69, 0x66, 0x00, 0x00, 0x49]);
 }
 
+/**
+ * A JPEG larger than the 128 KiB inspection window whose EXIF segment sits past
+ * it, so a bounded read genuinely cannot cover the header.
+ */
+export function buildLateExifJpeg() {
+  const bytes = [0xff, 0xd8];
+  const segment = (marker, payload) => {
+    const length = payload.length + 2;
+    bytes.push(0xff, marker, (length >> 8) & 0xff, length & 0xff, ...payload);
+  };
+  const padding = new Array(60000).fill(0x41);
+  segment(0xe2, padding);
+  segment(0xe2, padding);
+  segment(0xe2, padding);
+  segment(0xe1, [0x45, 0x78, 0x69, 0x66, 0x00, 0x00, ...buildTiff({ make: "Nikon", model: "Z6" })]);
+  segment(0xc0, [8, 0x0b, 0xb8, 0x0f, 0xa0, 1, 1, 0x11, 0]);
+  segment(0xda, [1, 1, 0, 0, 63, 0]);
+  bytes.push(0x00, 0x11, 0x22);
+  return new Uint8Array(bytes);
+}
+
 export function buildPng(width, height) {
   const bytes = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52];
   bytes.push((width >> 24) & 0xff, (width >> 16) & 0xff, (width >> 8) & 0xff, width & 0xff);

@@ -67,6 +67,9 @@ test("photo parameters carry the browse context", () => {
   assert.equal(params.prefix, "photos/");
   assert.equal(params.cursor, "photos/b.jpg");
   assert.equal(params.q, "sea");
+  const dotted = parsePhotoParams(new URLSearchParams("key=Chicago+8-12-06%2FMarita+in+Her+Natural+Habitat...Old+Navy.JPG&prefix=Chicago+8-12-06%2F"));
+  assert.equal(dotted.key, "Chicago 8-12-06/Marita in Her Natural Habitat...Old Navy.JPG");
+  assert.equal(dotted.prefix, "Chicago 8-12-06/");
   assert.throws(() => parsePhotoParams(new URLSearchParams("")), /Invalid key/);
 });
 

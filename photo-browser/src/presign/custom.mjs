@@ -40,6 +40,13 @@ export function formatAmzDate(epochMs) {
   return new Date(epochMs).toISOString().replace(/[-:]/g, "").replace(/\.\d{3}Z$/, "Z");
 }
 
+/** Strips trailing `/` characters in one pass; a run of slashes costs O(n). */
+function withoutTrailingSlashes(value) {
+  let end = value.length;
+  while (end > 0 && value.charCodeAt(end - 1) === 47) end -= 1;
+  return value.slice(0, end);
+}
+
 /**
  * Resolves the request scheme, host and base path for a bucket.
  * Virtual-hosted style is the default; a custom endpoint (S3-compatible
@@ -51,7 +58,7 @@ export function formatAmzDate(epochMs) {
 export function resolveEndpoint({ bucket, region, endpoint }) {
   if (endpoint) {
     const url = new URL(endpoint);
-    const basePath = url.pathname.replace(/\/+$/, "");
+    const basePath = withoutTrailingSlashes(url.pathname);
     return {
       scheme: url.protocol.replace(/:$/, ""),
       host: url.host,

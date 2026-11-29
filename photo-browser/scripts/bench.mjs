@@ -45,7 +45,9 @@ function stopChild() {
   if (child.exitCode !== null || child.killed) return;
   if (process.platform === "win32") {
     // PID-targeted, so no other process can be hit.
-    spawn("taskkill", ["/PID", String(child.pid), "/T", "/F"], { stdio: "ignore" });
+    spawn(join(process.env.SystemRoot || "C:\Windows", "System32", "taskkill.exe"), ["/PID", String(child.pid), "/T", "/F"], {
+      stdio: "ignore",
+    });
   } else {
     child.kill("SIGTERM");
   }

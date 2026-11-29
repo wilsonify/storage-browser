@@ -2,7 +2,6 @@ import { spawnSync } from "node:child_process";
 import { readFileSync, readdirSync } from "node:fs";
 import { dirname, extname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { Script } from "node:vm";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const SKIP_DIRS = new Set([
@@ -47,11 +46,11 @@ for (const file of files) {
 const html = readFileSync(join(root, "index.html"), "utf-8");
 const inlineScripts = [...html.matchAll(/<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/g)];
 for (const [index, match] of inlineScripts.entries()) {
-  try {
-    new Script(match[1], { filename: `index.html#inline-${index + 1}` });
-  } catch (error) {
+  const result = spawnSync(process.execPath, ["--check", "-"], { input: match[1], encoding: "utf-8" });
+  if (result.status !== 0) {
     failures += 1;
-    console.error(`syntax error in index.html inline script #${index + 1}: ${error.message}`);
+    console.error(`syntax error in index.html inline script #${index + 1}:`);
+    console.error((result.stderr || result.stdout || "").trim());
   }
 }
 

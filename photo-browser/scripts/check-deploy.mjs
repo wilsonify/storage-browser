@@ -5,9 +5,10 @@
 // test/config.test.mjs (assets.directory is ./public and holds two files).
 
 import { spawn } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { gzipSync } from "node:zlib";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const localConfig = join(root, "wrangler.jsonc");
@@ -44,5 +45,30 @@ child.on("error", (error) => {
 });
 
 child.on("close", (code) => {
-  process.exit(code ?? 1);
+  if (code !== 0) {
+    process.exit(code ?? 1);
+  }
+
+  // The emitted bundle is the only proof of what a deploy would upload, so the
+  // development harness and its test-only dependency are rejected here rather
+  // than trusted to stay out of the import graph.
+  const bundlePath = join(root, ".wrangler", "verify", "worker.js");
+  if (!existsSync(bundlePath)) {
+    console.error("check:deploy: wrangler did not write .wrangler/verify/worker.js");
+    process.exit(1);
+  }
+
+  const source = readFileSync(bundlePath, "utf8");
+  const leaked = ["@aws-sdk/s3-request-presigner", "bench-entry.mjs", "dev-entry.mjs"].filter((marker) =>
+    source.includes(marker),
+  );
+  if (leaked.length) {
+    console.error(`check:deploy: development-only code reached the production bundle: ${leaked.join(", ")}`);
+    process.exit(1);
+  }
+
+  console.log(
+    `check:deploy: bundle ${Buffer.byteLength(source)} bytes (${gzipSync(source).length} bytes gzip); development harness excluded`,
+  );
+  process.exit(0);
 });

@@ -21,6 +21,7 @@
     "@aws-sdk/client-s3": "^3.1127.0"
   },
   "devDependencies": {
+    "@aws-sdk/s3-request-presigner": "^3.1179.0",
     "@smithy/signature-v4": "^5.3.0",
     "wrangler": "^4.138.0"
   }

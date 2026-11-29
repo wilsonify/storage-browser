@@ -127,3 +127,18 @@ test("the copied authentication module keeps its provenance note", () => {
   const auth = readFileSync(join(root, "src/auth.mjs"), "utf8");
   assert.match(auth, /Copied verbatim from s3-browser\/cloudflare\/auth\.mjs/);
 });
+
+test("the SDK presigner stays in the development benchmark", () => {
+  const packageJson = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
+  assert.equal("@aws-sdk/s3-request-presigner" in packageJson.dependencies, false, "it is not a runtime dependency");
+  assert.equal("@aws-sdk/s3-request-presigner" in packageJson.devDependencies, true);
+
+  const importers = walk("src")
+    .filter((path) => path.endsWith(".mjs"))
+    .filter((path) => readFileSync(join(root, path), "utf8").includes("@aws-sdk/s3-request-presigner"));
+  assert.deepEqual(importers, ["src/bench-entry.mjs"], "only the benchmark may import the SDK presigner");
+
+  const devEntry = readFileSync(join(root, "src/dev-entry.mjs"), "utf8");
+  assert.match(devEntry, /from "\.\/bench-entry\.mjs"/);
+  assert.equal(production.main, "./src/worker.mjs");
+});

@@ -112,7 +112,8 @@ export function sortFiles(files, sort, order) {
   const direction = order === "desc" ? -1 : 1;
   const compare = (left, right) => {
     if (sort === "size") return (left.size ?? -1) - (right.size ?? -1);
-    if (sort === "modified") return String(right.modified ?? "").localeCompare(String(left.modified ?? ""));
+    // ISO-8601 timestamps compare lexicographically, oldest first.
+    if (sort === "modified") return String(left.modified ?? "").localeCompare(String(right.modified ?? ""));
     // Code-unit order, not locale order: `sort=name&order=asc` must be exactly
     // the order S3 listed (UTF-8 byte order), so a locale-aware compare would
     // quietly disagree with the cursor and the "ascending key order" notice.
@@ -120,7 +121,6 @@ export function sortFiles(files, sort, order) {
     const rightKey = String(right.key ?? right.name ?? "");
     return leftKey < rightKey ? -1 : leftKey > rightKey ? 1 : 0;
   };
-  // `modified` compares newest-first by construction, so descending reverses it.
   return [...files].sort((left, right) => direction * compare(left, right));
 }
 

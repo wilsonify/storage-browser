@@ -7,8 +7,9 @@ for the UI.
 Phase 1 (this release) is **read-only**: it lists, previews and describes photos.
 It never writes, moves, rewrites or deletes an object.
 
-- Architecture and data model: [ARCHITECTURE.md](ARCHITECTURE.md)
-- Trust boundaries and remaining risks: [SECURITY.md](SECURITY.md)
+- Plan, scope and acceptance criteria: [PLAN.md](../docs/photo-browser/PLAN.md)
+- Architecture and data model: [ARCHITECTURE.md](../docs/photo-browser/ARCHITECTURE.md)
+- Trust boundaries and remaining risks: [SECURITY.md](../docs/photo-browser/SECURITY.md)
 
 ## What it does
 
@@ -36,7 +37,7 @@ It never writes, moves, rewrites or deletes an object.
 ```bash
 cd photo-browser
 npm install
-npm test                # 92 unit tests, no credentials or network
+npm test                # 102 unit tests, no credentials or network
 npm run verify          # syntax + coverage gate + real Wrangler dry run
 ```
 
@@ -164,7 +165,7 @@ server and has no write path.
 ## Tests
 
 ```bash
-npm test               # node --test: 99 tests
+npm test               # node --test: 102 tests
 npm run test:coverage  # same suite with the 80/80/80 gate
 npm run test:e2e       # real Worker in workerd against a mock S3 (73 checks)
 npm run check:deploy   # real Wrangler bundle dry run
@@ -226,8 +227,8 @@ The suite asserts, among other things, that:
 ## Cloudflare Workers Free
 
 Hosting fits the Free plan as implemented and measured here: no KV, D1, R2,
-Durable Objects, Queues or paid features, a 749 KiB worker bundle
-(149 KiB gzip), and presigning measured at ~1 ms for a 48-tile page in workerd.
+Durable Objects, Queues or paid features, a 753 KiB worker bundle
+(150 KiB gzip), and presigning measured at ~1 ms for a 48-tile page in workerd.
 
 The limits that shape the design:
 
@@ -255,13 +256,14 @@ Exceeding these fails the request; on the Free plan it never bills.
 - **EXIF is JPEG only.** PNG, WebP and GIF expose dimensions; TIFF/HEIC are
   reported as unsupported rather than guessed at.
 - **Metadata inspection reads at most 128 KiB** of a file (one range request).
-  If the header does not fit, the page says "not fully inspected" instead of
-  claiming nothing is there.
+  When the object is larger than that window, the page says "not fully
+  inspected". When the whole file was read but its header is incomplete, it says
+  "malformed" — "could not parse" is never turned into "no metadata".
 - **No object tags.** `GetObjectTagging` is not in the Phase 1 IAM policy, so tags
   are not shown. Adding them is a documented IAM change plus a subrequest.
 - **No metadata editing yet.** Descriptions, tags and favourites are specified in
-  [ARCHITECTURE.md](ARCHITECTURE.md#phase-2-specification-not-implemented) and
-  not implemented.
+  [ARCHITECTURE.md](../docs/photo-browser/ARCHITECTURE.md#phase-2-specification-not-implemented)
+  and [PLAN.md](../docs/photo-browser/PLAN.md#phase-2-requirements-not-implemented), and not implemented.
 - **No live verification in this repository.** No Cloudflare account, Access
   tenant, AWS keys or bucket were used. Verified locally in workerd: the full
   browse and photo matrix against a mock S3 that validates every signature

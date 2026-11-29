@@ -1,5 +1,7 @@
 # Security model
 
+Plan and acceptance criteria: [PLAN.md](PLAN.md).
+
 Photo-browser is a private viewer for a private bucket. This document states what
 protects it, what it deliberately does not do, and what you still own.
 
@@ -138,7 +140,7 @@ vector. This is a requirement of that phase, not an optional hardening step.
 - [ ] `ACCESS_TEAM_DOMAIN` and `ACCESS_AUD` are set; `/browse` returns `401` signed
       out and the UI signed in
 - [ ] The AWS key is a **dedicated** IAM user for photo-browser with only
-      `s3:ListBucket` and `s3:GetObject` (see [README](README.md#iam-a-dedicated-least-privilege-identity))
+      `s3:ListBucket` and `s3:GetObject` (see [README](../../photo-browser/README.md#iam-a-dedicated-least-privilege-identity))
 - [ ] `ALLOWED_BUCKETS` matches the IAM scope
 - [ ] No secrets in the gitignored `wrangler.jsonc`, in `.dev.vars`, or in the repo
 - [ ] `npm run check:deploy` shows only expected bindings and two assets

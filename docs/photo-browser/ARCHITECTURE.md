@@ -1,5 +1,7 @@
 # Architecture and data model
 
+Plan and acceptance criteria: [PLAN.md](PLAN.md).
+
 Phase 1 is a read-only, server-rendered Worker over a private S3 bucket.
 
 ```
@@ -129,14 +131,15 @@ are never rewritten, copied or deleted, which is why object-metadata editing
 ## Image metadata inspection
 
 One ranged `GetObject` (`bytes=0-131071`) per opened photo, parsed in-Worker. The
-status is explicit, because "no EXIF" and "could not look far enough" are different
-facts:
+status is explicit, because "no EXIF", "could not look far enough" and "read it all
+but could not parse it" are different facts:
 
 | Status | Meaning | Rendering |
 | --- | --- | --- |
 | `complete` | Header read, embedded metadata found | Fields + "Read from the image header" |
-| `absent` | Header read fully, no EXIF present | Dimensions + "carries no embedded EXIF metadata" |
-| `truncated` | The 128 KiB window ended first | "Not fully inspected…" |
+| `absent` | Whole object read, no EXIF present | Dimensions + "carries no embedded EXIF metadata" |
+| `truncated` | The 128 KiB window ended before the object did | "Not fully inspected…" |
+| `malformed` | Whole object read, metadata block incomplete or unparseable | "read in full… incomplete or could not be parsed" |
 | `unsupported` | Format not parsed (PDF, TIFF, HEIC…) | "not inspected for this file type" |
 
 Supported: JPEG EXIF (make, model, lens, capture time, exposure, aperture, ISO,
@@ -163,19 +166,20 @@ S3 cannot resize images, and the Free plan cannot run image processing. So:
 
 ## Presigning: the measured decision
 
-Two implementations were built behind the same interface and measured for one
-48-tile page inside workerd, through the development entry
-(`npm run bench:presign`):
+Both implementations are measured for one 48-tile page inside workerd, through the
+development entry (`npm run bench:presign`), with the same keys and the same
+warm-up call:
 
 | Candidate | Median | Min–max | Verdict |
 | --- | --- | --- | --- |
-| AWS SDK presigner (`@aws-sdk/s3-request-presigner`) | 10 ms | 8–12 ms | over budget |
+| AWS SDK presigner (`@aws-sdk/s3-request-presigner`) | 9 ms | 8–12 ms | over budget |
 | Custom WebCrypto SigV4 signer | **1 ms** | 0–1 ms | within budget |
 
 Budget: 3 ms for 48 URLs, i.e. 30% of the 10 ms Workers Free CPU ceiling. The SDK
-path would have spent the whole per-request budget on signing alone, so it was
-deleted rather than kept as an unused branch. Node measurements agreed on the
-direction (7.31 ms vs 2.14 ms for the same 48 URLs).
+candidate spends most of the per-request budget on signing alone, so the custom
+signer ships. The comparison is still runnable: `src/bench-entry.mjs` imports the
+SDK presigner, only `src/dev-entry.mjs` imports the benchmark, and
+`npm run check:deploy` fails if either reaches the emitted bundle.
 
 Why the custom signer is cheap: the credential scope (date, region, service) is
 identical for every URL in a page, so the four-step signing-key derivation happens
@@ -204,7 +208,7 @@ Presigned URLs expire after 15 minutes and are scoped to one key and `GET`.
 CPU: presigning ≈ 1 ms per 48 tiles (measured). Listing XML parsing and the EXIF
 scan are the remaining costs; the Worker caps itself at 30 subrequests, well under
 the platform's 50. Production CPU per request is not measured in this repository —
-see the limitations in [README.md](README.md#known-limitations).
+see the limitations in [README.md](../../photo-browser/README.md#known-limitations).
 
 ## How the flows are verified
 
@@ -213,12 +217,12 @@ S3 (`scripts/mock-s3.mjs`) that implements delimiter listings, `HeadObject`, ran
 `GetObject` and a denied object, and that recomputes SigV4 for both header-signed
 SDK calls and the presigned URLs found in the rendered HTML. It asserts the browse
 matrix (root, sub-prefix, page 2, in-page sort, bounded filter, `fav` honesty),
-the photo matrix (EXIF+GPS, absent, truncated, unsupported, denied, missing), and
+the photo matrix (EXIF+GPS, absent, truncated, malformed, unsupported, denied, missing), and
 that presigned thumbnails, full images and downloads are accepted. A second phase
 runs the production entry and asserts `401` before any storage call.
 
 Unit tests cover the modules directly; the harness covers them composed, in the
-runtime that ships. See [README.md](README.md#end-to-end-against-a-local-mock-s3).
+runtime that ships. See [README.md](../../photo-browser/README.md#end-to-end-against-a-local-mock-s3).
 
 ## Rejected alternatives
 
@@ -232,5 +236,5 @@ runtime that ships. See [README.md](README.md#end-to-end-against-a-local-mock-s3
   the 50-subrequest limit at 48 tiles.
 - **Proxy image bytes through the Worker.** It would turn every image into a Worker
   request and a CPU-heavy stream; presigned direct access is strictly better here.
-- **Accepting the SDK presigner for simplicity.** Measured at 10 ms for one page,
+- **Accepting the SDK presigner for simplicity.** Measured at 9 ms for one page,
   it alone consumes the Free-plan CPU budget.

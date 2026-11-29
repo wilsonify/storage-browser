@@ -152,7 +152,9 @@ function stopChild(child) {
   if (!child || child.exitCode !== null) return Promise.resolve();
   return new Promise((resolve) => {
     if (process.platform === "win32") {
-      spawn("taskkill", ["/PID", String(child.pid), "/T", "/F"], { stdio: "ignore" }).once("exit", () => resolve());
+      spawn(join(process.env.SystemRoot || "C:\Windows", "System32", "taskkill.exe"), ["/PID", String(child.pid), "/T", "/F"], {
+        stdio: "ignore",
+      }).once("exit", () => resolve());
     } else {
       child.once("exit", () => resolve());
       child.kill("SIGTERM");

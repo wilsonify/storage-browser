@@ -43,8 +43,9 @@ npm run verify          # syntax + coverage gate + real Wrangler dry run
 
 ### Run it locally
 
-The Worker authenticates **every** request with a Cloudflare Access JWT and fails
-closed, so local work uses a separate, loopback-only entry point:
+The Worker authenticates **every** request except `/api/health` with a Cloudflare
+Access JWT and fails closed, so local work uses a separate, loopback-only entry
+point:
 
 ```bash
 cp wrangler.dev.example.jsonc wrangler.dev.jsonc   # gitignored
@@ -104,6 +105,12 @@ Until both values are set, every page returns `503` — that is the intended
 fail-closed behaviour, not a bug. The `workers.dev` hostname needs its **own**
 Access application: an AUD is bound to one application, so `s3-browser`'s AUD
 cannot be reused here.
+
+`/api/health` skips JWT verification at the Worker level, but that is not a promise
+of public reachability. Access sits in front of the Worker, and where Access covers
+the whole hostname — the configuration above, and the one this deployment uses — an
+external request to `/api/health` is redirected to the Access login. The route
+answers `{"ok":true}` only to a caller Access has already admitted.
 
 Verify what will be uploaded before deploying:
 
@@ -197,9 +204,12 @@ bundle in workerd, with no AWS account, credentials or network:
 4. It follows a presigned thumbnail, a presigned full image and a presigned
    download, and fails if the mock rejects any signature.
 5. A second phase runs the **production** entry (`src/worker.mjs`) against the same
-   mock with Access configured and no token: `/api/health` stays public, `/browse`
-   and `/styles.css` are `401` with `WWW-Authenticate: Bearer`, and the mock sees
-   no listing request, so nothing reaches storage before authentication.
+   mock with Access configured and no token: the Worker answers `/api/health`
+   without a token, `/browse` and `/styles.css` are `401` with
+   `WWW-Authenticate: Bearer`, and the mock sees no listing request, so nothing
+   reaches storage before authentication. This calls the Worker directly; in
+   production Access is in front of it, so an external `/api/health` request gets
+   the Access login redirect wherever Access covers the hostname.
 
 Substitutions, stated plainly: S3 is the mock, and the authenticated phase uses
 `src/dev-entry.mjs`, which wraps the same `createHandler` as production — that is

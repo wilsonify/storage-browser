@@ -35,7 +35,9 @@ Four independent facts must hold:
 ## Authentication
 
 `src/auth.mjs` is copied verbatim from `s3-browser` and verifies the
-`Cf-Access-Jwt-Assertion` header on **every** request except `/api/health`:
+`Cf-Access-Jwt-Assertion` header on **every** request except `/api/health` (a
+Worker-level exception only: Access can still gate that path at the edge, and does
+where Access covers the whole hostname):
 
 - `alg` must be exactly `RS256`; `kid` must resolve to a published key
 - signature verified with WebCrypto against `https://<team>/cdn-cgi/access/certs`

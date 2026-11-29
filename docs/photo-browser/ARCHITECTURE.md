@@ -21,7 +21,7 @@ Two properties follow from that shape:
 ## Request flow
 
 ```
-GET /api/health          public, `{"ok":true}`, no storage access
+GET /api/health          no token required, `{"ok":true}`, no storage access
 GET /styles.css          authenticated, delegated to the ASSETS binding
 GET /viewer.js           authenticated, delegated to the ASSETS binding
 GET / , /browse , /photo authenticated, one server-rendered page
@@ -33,6 +33,21 @@ Authentication happens before routing (except `/api/health`), before any S3 clie
 is constructed, and before static assets are served. A malformed request is
 rejected by validation that also runs before the S3 client exists, so a bad prefix
 cannot cause a storage call.
+
+The `/api/health` exception is a Worker-level rule: the route skips JWT
+verification. It is not a promise of public reachability. Access sits in front of
+the Worker, and where Access covers the whole hostname (as it does on this
+deployment) an external request to `/api/health` receives the Access login
+redirect; the route answers `{"ok":true}` only to a request that has already
+passed Access.
+
+Object reads use the AWS SDK, but a `403`/`401` from `HeadObject` or from the
+ranged `GetObject` is retried once through the same WebCrypto presigner the tiles
+use: one byte for the object metadata, the same 128 KiB window for the EXIF read.
+S3 answers the presigned form consistently when it intermittently rejects the
+SDK's signature (`SignatureDoesNotMatch`), so a transient rejection no longer
+turns a readable object into the "not accessible" page. Both attempts are logged
+by error name and status only.
 
 ## Pagination, sorting, filtering
 

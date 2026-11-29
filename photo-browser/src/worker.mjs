@@ -371,6 +371,10 @@ async function renderPhoto({ env, url, getAdapter, getPresigner }) {
   } catch (error) {
     const denied = error?.$metadata?.httpStatusCode;
     if (denied !== 403 && denied !== 401) throw error;
+    // A denial is a real condition, not just a rendered placeholder: log its
+    // name and status (never the message, key or URL) so `wrangler tail` can
+    // explain why an object became unreadable.
+    logFailure(error);
     head = {
       exists: true,
       inaccessible: true,

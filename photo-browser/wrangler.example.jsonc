@@ -1,0 +1,33 @@
+// Template for a first deployment. Copy to wrangler.jsonc (gitignored) and fill
+// in your own bucket, allow-list and Access values. Nothing account-specific is
+// committed here, and AWS keys are Worker secrets, never vars.
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "photo-browser",
+  "main": "./src/worker.mjs",
+  "compatibility_date": "2025-09-24",
+  "compatibility_flags": ["nodejs_compat"],
+  "alias": {
+    "@aws-sdk/xml-builder": "@aws-sdk/xml-builder/dist-cjs/index.js"
+  },
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS",
+    "run_worker_first": true
+  },
+  "vars": {
+    "PHOTO_BROWSER_BUCKET": "my-photos-bucket",
+    "ALLOWED_BUCKETS": "my-photos-bucket",
+    "AWS_REGION": "us-east-1",
+    "S3_ENDPOINT": "",
+    "PAGE_SIZE": "48",
+    "METADATA_PREFIX": ".photo-browser/",
+    "THUMB_PREFIX": "",
+    // While either Access value is empty, every page fails closed with 503.
+    "ACCESS_TEAM_DOMAIN": "",
+    "ACCESS_AUD": ""
+  },
+  "observability": {
+    "enabled": true
+  }
+}

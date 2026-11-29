@@ -9,6 +9,7 @@
 // shapes. See README.md ("Reused from s3-browser").
 
 import { GetObjectCommand, HeadObjectCommand, ListObjectsV2Command, S3Client } from "@aws-sdk/client-s3";
+import { createPresigner } from "./presign/index.mjs";
 
 // Workers Free allows 50 subrequests per invocation. Requests here never need
 // more than 30, and keeping a lower ceiling makes the bound explicit in tests.
@@ -62,6 +63,16 @@ export function validateBucketName(value) {
   return trimmed;
 }
 
+/**
+ * Traversal is a property of a path segment, not of any two consecutive dots.
+ * S3 keys such as `Chicago 8-12-06/Marita in Her Natural Habitat...Old Navy.JPG`
+ * are legal, are listed by the bucket, and must stay openable, so only a segment
+ * that is exactly `..` is refused.
+ */
+function hasTraversalSegment(value) {
+  return value.split("/").some((segment) => segment === "..");
+}
+
 export function sanitizePrefix(value) {
   if (value == null || value === "") return "";
   const raw = String(value).replace(/\\/g, "/");
@@ -75,7 +86,7 @@ export function sanitizePrefix(value) {
   const hadTrailingSlash = end < raw.length;
   const trimmed = raw.slice(start, end);
   const stripped = hadTrailingSlash && trimmed ? `${trimmed}/` : trimmed;
-  if (stripped.includes("..")) {
+  if (hasTraversalSegment(stripped)) {
     throw new Error(`Invalid key: ${value}`);
   }
   if (stripped === ".") return "";
@@ -88,7 +99,7 @@ export function normalizeKey(value) {
   }
 
   const normalized = String(value).replace(/\\/g, "/");
-  if (normalized.includes("..")) {
+  if (hasTraversalSegment(normalized)) {
     throw new Error(`Invalid key: ${value}`);
   }
 
@@ -118,7 +129,7 @@ export function validateCursor(value, prefix = "") {
     throw new Error("Invalid cursor: missing value");
   }
   const normalized = value.replace(/\\/g, "/");
-  if (normalized.includes("..") || normalized.includes("\0")) {
+  if (hasTraversalSegment(normalized) || normalized.includes("\0")) {
     throw new Error("Invalid cursor: rejected characters");
   }
   const cursor = normalized.replace(/^\/+/, "");
@@ -178,6 +189,40 @@ function nameFromKey(key) {
   return key.split("/").pop();
 }
 
+function stringMetadata(metadata) {
+  const values = {};
+  for (const [name, value] of Object.entries(metadata || {})) {
+    if (typeof value === "string") values[name] = value;
+  }
+  return values;
+}
+
+function isMissingObject(error, status) {
+  return status === 404 || error?.name === "NotFound" || error?.name === "NoSuchKey";
+}
+
+/** `bytes 0-0/575068` carries the object's full size even for a ranged read. */
+function totalFromContentRange(value) {
+  const match = /^bytes \d+-\d+\/(\d+|\*)$/.exec(String(value || ""));
+  return match && match[1] !== "*" ? Number(match[1]) : null;
+}
+
+/** Turns a failed presigned fetch into the same shape the SDK's errors have. */
+async function storageErrorFromResponse(response) {
+  let name = `HTTP${response.status}`;
+  try {
+    const text = await response.text();
+    const match = /<Code>([^<]+)<\/Code>/.exec(text);
+    if (match) name = match[1];
+  } catch {
+    // A bodyless error still carries its status.
+  }
+  const error = new Error(name);
+  error.name = name;
+  error.$metadata = { httpStatusCode: response.status };
+  return error;
+}
+
 /** The largest key or common prefix on a page; the keyset cursor for the next one. */
 export function nextCursorOf(folders, files) {
   const candidates = [];
@@ -194,6 +239,34 @@ export class S3Adapter {
     this.endpoint = getEndpoint(env);
     this.defaultBucket = getDefaultBucket(env);
     this.allowedBuckets = parseAllowedBuckets(env.ALLOWED_BUCKETS);
+    this.credentials = {
+      accessKeyId: env.AWS_ACCESS_KEY_ID,
+      secretAccessKey: env.AWS_SECRET_ACCESS_KEY,
+    };
+    this.presignerOverride = options.presigner || null;
+    this.fetchImpl = options.fetchImpl || ((url, init) => fetch(url, init));
+    this.presigners = new Map();
+  }
+
+  /**
+   * The WebCrypto presigner, one per bucket. Its signatures are the ones S3
+   * consistently accepts here, so object reads fall back to them when an SDK
+   * request is rejected with a signature mismatch.
+   */
+  presignerFor(bucket) {
+    if (this.presignerOverride) return this.presignerOverride;
+    if (!this.presigners.has(bucket)) {
+      this.presigners.set(
+        bucket,
+        createPresigner({
+          bucket,
+          region: this.region,
+          credentials: this.credentials,
+          endpoint: this.endpoint,
+        }),
+      );
+    }
+    return this.presigners.get(bucket);
   }
 
   async send(command, budget) {
@@ -264,35 +337,90 @@ export class S3Adapter {
     };
   }
 
-  /** Returns `{ exists: false }` for a missing object and throws for a denied one. */
+  /**
+   * Returns `{ exists: false }` for a missing object and throws for a denied one.
+   *
+   * S3 intermittently answers `HeadObject` with `403 SignatureDoesNotMatch` for
+   * objects the same credentials read through `GetObject` (the presigned tiles on
+   * the page are proof of that). A one-byte ranged GET carries the same metadata,
+   * so a denied HEAD is retried that way before the page reports the object as
+   * unreadable.
+   */
   async headObject(bucket, key, budget) {
     const safeBucket = this.resolveBucket(bucket);
     const safeKey = validateObjectKey(key);
 
     try {
-      const head = await this.send(new HeadObjectCommand({ Bucket: safeBucket, Key: safeKey }), budget);
-      const userMetadata = {};
-      for (const [name, value] of Object.entries(head.Metadata || {})) {
-        if (typeof value === "string") userMetadata[name] = value;
-      }
-
-      return {
-        exists: true,
-        bucket: safeBucket,
-        key: safeKey,
-        size: head.ContentLength ?? null,
-        contentType: head.ContentType || null,
-        etag: head.ETag || null,
-        modified: isoOrNull(head.LastModified),
-        userMetadata,
-      };
+      return await this.headViaHead(safeBucket, safeKey, budget);
     } catch (error) {
       const status = error?.$metadata?.httpStatusCode;
-      if (status === 404 || error?.name === "NotFound" || error?.name === "NoSuchKey") {
-        return { exists: false, bucket: safeBucket, key: safeKey };
+      if (isMissingObject(error, status)) return { exists: false, bucket: safeBucket, key: safeKey };
+      if (status !== 403 && status !== 401) throw error;
+      // The page will recover through the ranged read, but the S3 error name is
+      // what distinguishes a signature problem from a permission one, so keep it
+      // in the log (name and status only; never the key, URL or message).
+      console.error(
+        "photo-browser head denied, retrying as ranged GET:",
+        JSON.stringify({ name: String(error?.name || "Error").slice(0, 64), httpStatusCode: status }),
+      );
+
+      try {
+        return await this.headViaPresignedGet(safeBucket, safeKey, budget);
+      } catch (fallbackError) {
+        if (isMissingObject(fallbackError, fallbackError?.$metadata?.httpStatusCode)) {
+          return { exists: false, bucket: safeBucket, key: safeKey };
+        }
+        console.error(
+          "photo-browser presigned fallback failed:",
+          JSON.stringify({
+            name: String(fallbackError?.name || "Error").slice(0, 64),
+            httpStatusCode: fallbackError?.$metadata?.httpStatusCode,
+          }),
+        );
+        throw error;
       }
-      throw error;
     }
+  }
+
+  async headViaHead(bucket, key, budget) {
+    const head = await this.send(new HeadObjectCommand({ Bucket: bucket, Key: key }), budget);
+    return {
+      exists: true,
+      bucket,
+      key,
+      size: head.ContentLength ?? null,
+      contentType: head.ContentType || null,
+      etag: head.ETag || null,
+      modified: isoOrNull(head.LastModified),
+      userMetadata: stringMetadata(head.Metadata),
+    };
+  }
+
+  async headViaPresignedGet(bucket, key, budget) {
+    if (budget && !budget.take(1)) throw new BudgetExhaustedError();
+    const url = await this.presignerFor(bucket).presignGet(key, { expiresIn: 60 });
+    const response = await this.fetchImpl(url, { method: "GET", headers: { Range: "bytes=0-0" } });
+    if (!response.ok) throw await storageErrorFromResponse(response);
+    try {
+      await response.body?.cancel?.();
+    } catch {
+      // The body is one byte; a failed cancel must not fail the page.
+    }
+    const length = Number(response.headers.get("content-length"));
+    const userMetadata = {};
+    response.headers.forEach((value, name) => {
+      if (name.startsWith("x-amz-meta-")) userMetadata[name.slice("x-amz-meta-".length)] = value;
+    });
+    return {
+      exists: true,
+      bucket,
+      key,
+      size: totalFromContentRange(response.headers.get("content-range")) ?? (Number.isFinite(length) ? length : null),
+      contentType: response.headers.get("content-type"),
+      etag: response.headers.get("etag"),
+      modified: isoOrNull(response.headers.get("last-modified")),
+      userMetadata,
+    };
   }
 
   /**
@@ -304,10 +432,17 @@ export class S3Adapter {
     const safeKey = validateObjectKey(key);
     const range = `bytes=0-${Math.max(0, limitBytes - 1)}`;
 
-    const response = await this.send(
-      new GetObjectCommand({ Bucket: safeBucket, Key: safeKey, Range: range }),
-      budget,
-    );
+    let response;
+    try {
+      response = await this.send(
+        new GetObjectCommand({ Bucket: safeBucket, Key: safeKey, Range: range }),
+        budget,
+      );
+    } catch (error) {
+      const status = error?.$metadata?.httpStatusCode;
+      if (status !== 403 && status !== 401) throw error;
+      return this.readHeadBytesViaPresignedGet(safeBucket, safeKey, range, budget);
+    }
 
     const body = response.Body;
     const bytes = body && typeof body.transformToByteArray === "function"
@@ -320,6 +455,20 @@ export class S3Adapter {
       bytes,
       contentType: response.ContentType || null,
       contentRange: response.ContentRange || null,
+    };
+  }
+
+  async readHeadBytesViaPresignedGet(bucket, key, range, budget) {
+    if (budget && !budget.take(1)) throw new BudgetExhaustedError();
+    const url = await this.presignerFor(bucket).presignGet(key, { expiresIn: 60 });
+    const response = await this.fetchImpl(url, { method: "GET", headers: { Range: range } });
+    if (!response.ok) throw await storageErrorFromResponse(response);
+    return {
+      bucket,
+      key,
+      bytes: new Uint8Array(await response.arrayBuffer()),
+      contentType: response.headers.get("content-type"),
+      contentRange: response.headers.get("content-range"),
     };
   }
 }

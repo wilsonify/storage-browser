@@ -61,6 +61,26 @@ test("a size-limited header that ends early is reported as truncated", () => {
   assert.equal(inspection.values.make, undefined, "nothing is invented for an uninspected segment");
 });
 
+test("the same bytes are truncated for a larger object and malformed when the whole file was read", () => {
+  const bytes = buildTruncatedJpeg();
+
+  const bounded = inspectImage(bytes, { contentType: "image/jpeg", totalSize: 40_000_000 });
+  const completeObject = inspectImage(bytes, { contentType: "image/jpeg", totalSize: bytes.length });
+
+  assert.equal(bounded.status, INSPECTION_STATUS.truncated);
+  assert.match(bounded.notes.join(" "), /ended before the EXIF segment/);
+  assert.equal(completeObject.status, INSPECTION_STATUS.malformed, "a whole-file read is never a limited read");
+  assert.match(completeObject.notes.join(" "), /read in full/);
+  assert.notEqual(completeObject.status, INSPECTION_STATUS.absent, "damaged metadata is not the same as none");
+});
+
+test("a complete but damaged PNG header is malformed, not truncated", () => {
+  const short = buildPng(1, 1).slice(0, 10);
+
+  assert.equal(inspectImage(short).status, INSPECTION_STATUS.truncated, "unknown size stays conservative");
+  assert.equal(inspectImage(short, { totalSize: short.length }).status, INSPECTION_STATUS.malformed);
+});
+
 test("a partial TIFF block is reported as truncated rather than absent", () => {
   const full = buildJpeg({ tiff: EXIF_FIXTURE });
   // Cut inside the EXIF block: the parser must say "not fully inspected".

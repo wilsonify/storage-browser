@@ -8,7 +8,8 @@
 //
 //   complete    - the header was read and embedded metadata was found
 //   absent      - the header was read fully and the file carries no EXIF
-//   truncated   - the 128 KiB window ended before the header could be covered
+//   truncated   - the 128 KiB window ended before the object did
+//   malformed   - the whole object was read, but its metadata block is incomplete
 //   unsupported - the format is not one this parser understands
 
 export const EXIF_WINDOW_BYTES = 128 * 1024;
@@ -17,6 +18,10 @@ export const INSPECTION_STATUS = Object.freeze({
   complete: "complete",
   absent: "absent",
   truncated: "truncated",
+  // The whole object was read, so an early-ending header is a property of the
+  // file, not of the read. Kept distinct from `truncated`, which means the
+  // bounded window ended first.
+  malformed: "malformed",
   unsupported: "unsupported",
   // Not produced by the parser: the Worker uses it when S3 refuses to read the
   // object at all, so the page can say so instead of inventing an empty header.
@@ -438,13 +443,17 @@ function inspectWebp(data) {
   });
 }
 
+const MALFORMED_NOTE =
+  "The file was read in full, so this was not a limited read: its embedded metadata is incomplete or could not be parsed.";
+
 /**
  * Inspects the head of an image file.
  *
  * @param {Uint8Array|ArrayBuffer} input bytes read from the start of the object
  * @param {{ totalSize?: number | null, contentType?: string | null }} [context]
- *   `totalSize` distinguishes a file that genuinely has no EXIF from one whose
- *   header did not fit in the inspected window.
+ *   `totalSize` separates a bounded read from a complete one: when every byte
+ *   of the object was read, an early-ending header is `malformed`, never
+ *   `truncated`.
  */
 export function inspectImage(input, context = {}) {
   const data = toBytes(input);
@@ -460,8 +469,22 @@ export function inspectImage(input, context = {}) {
     });
   }
 
-  if (format === "jpeg") return inspectJpeg(data);
-  if (format === "png") return inspectPng(data);
-  if (format === "gif") return inspectGif(data);
-  return inspectWebp(data);
+  let inspection;
+  if (format === "jpeg") inspection = inspectJpeg(data);
+  else if (format === "png") inspection = inspectPng(data);
+  else if (format === "gif") inspection = inspectGif(data);
+  else inspection = inspectWebp(data);
+
+  // The parser cannot tell on its own whether it ran out of bytes or ran out of
+  // object; the caller knows the object size. Only a read shorter than the
+  // object is "not fully inspected".
+  const declaredSize = Number.isInteger(context.totalSize) && context.totalSize >= 0 ? context.totalSize : null;
+  const completeObjectRead = declaredSize !== null && data.length >= declaredSize;
+  if (inspection.status !== INSPECTION_STATUS.truncated || !completeObjectRead) return inspection;
+
+  return {
+    ...inspection,
+    status: INSPECTION_STATUS.malformed,
+    notes: [MALFORMED_NOTE],
+  };
 }

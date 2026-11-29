@@ -19,7 +19,7 @@ import {
 } from "../src/s3.mjs";
 import { BUCKET, baseEnv } from "./helpers.mjs";
 
-function fakeClient({ list = [], head = null, headError = null, body = new Uint8Array([1, 2, 3]), record = [] } = {}) {
+function fakeClient({ list = [], head = null, headError = null, getError = null, body = new Uint8Array([1, 2, 3]), record = [] } = {}) {
   return {
     async send(command) {
       record.push(command);
@@ -30,6 +30,7 @@ function fakeClient({ list = [], head = null, headError = null, body = new Uint8
           if (headError) throw headError;
           return head;
         case "GetObjectCommand":
+          if (getError) throw getError;
           return {
             Body: { transformToByteArray: async () => body },
             ContentType: "image/jpeg",
@@ -56,20 +57,31 @@ test("prefixes are normalised and traversal is refused", () => {
   assert.equal(sanitizePrefix("/photos/2024/"), "photos/2024/");
   assert.equal(sanitizePrefix("photos\\2024"), "photos/2024");
   assert.equal(sanitizePrefix("."), "");
+  assert.equal(sanitizePrefix("Photos...2020/"), "Photos...2020/");
+  assert.equal(sanitizePrefix("a..b"), "a..b");
   assert.throws(() => sanitizePrefix("photos/../../etc"), /Invalid key/);
+  assert.throws(() => sanitizePrefix("../photos"), /Invalid key/);
 });
 
 test("object keys are normalised and traversal is refused", () => {
   assert.equal(validateObjectKey("/photos/a.jpg"), "photos/a.jpg");
   assert.equal(normalizeKey("photos\\a.jpg"), "photos/a.jpg");
-  for (const invalid of [null, "", "/", "..", "a/../b", "a\u0000b", "a//b"]) {
+  // Dots inside a name are data, not traversal: the bucket lists and serves it.
+  assert.equal(
+    validateObjectKey("Chicago 8-12-06/Marita in Her Natural Habitat...Old Navy.JPG"),
+    "Chicago 8-12-06/Marita in Her Natural Habitat...Old Navy.JPG",
+  );
+  assert.equal(validateObjectKey("a..b/c.jpg"), "a..b/c.jpg");
+  for (const invalid of [null, "", "/", "..", "a/../b", "../etc", "a/..", "a\u0000b", "a//b"]) {
     assert.throws(() => validateObjectKey(invalid), /Invalid key/, String(invalid));
   }
 });
 
 test("a pagination cursor must stay inside the requested prefix", () => {
   assert.equal(validateCursor("photos/b.jpg", "photos/"), "photos/b.jpg");
+  assert.equal(validateCursor("photos/a...b.jpg", "photos/"), "photos/a...b.jpg");
   assert.throws(() => validateCursor("", "photos/"), /Invalid cursor/);
+  assert.throws(() => validateCursor("photos/..", "photos/"), /Invalid cursor/);
   assert.throws(() => validateCursor("photos/../../x", "photos/"), /Invalid cursor/);
   assert.throws(() => validateCursor("other/b.jpg", "photos/"), /outside the requested prefix/);
 });
@@ -172,10 +184,71 @@ test("headObject reports a missing object and rethrows a denied one", async () =
 
   const denied = new Error("Access denied");
   denied.$metadata = { httpStatusCode: 403 };
+  const presigner = { presignGet: async (key) => `https://s3.test/${key}` };
+  const fetchImpl = async () => new Response(null, { status: 403 });
   await assert.rejects(
-    () => new S3Adapter(baseEnv(), { client: fakeClient({ headError: denied }) }).headObject(BUCKET, "private.jpg"),
+    () =>
+      new S3Adapter(baseEnv(), { client: fakeClient({ headError: denied }), presigner, fetchImpl }).headObject(
+        BUCKET,
+        "private.jpg",
+      ),
     /Access denied/,
   );
+});
+
+test("a denied HEAD is retried through a presigned one-byte GET", async () => {
+  const calls = [];
+  const denied = new Error("SignatureDoesNotMatch");
+  denied.name = "SignatureDoesNotMatch";
+  denied.$metadata = { httpStatusCode: 403 };
+  const presigner = {
+    presignGet: async (key, options) => {
+      calls.push([key, options.expiresIn]);
+      return `https://s3.test/${key}`;
+    },
+  };
+  const fetchImpl = async (url, init) => {
+    calls.push([url, init.method, init.headers.Range]);
+    return new Response(new Uint8Array([0xff]), {
+      status: 206,
+      headers: {
+        "content-range": "bytes 0-0/575068",
+        "content-type": "image/jpeg",
+        etag: '"5c8f8da1ac77b79075235f5fb489d92f"',
+        "last-modified": "Sat, 30 Mar 2024 18:58:49 GMT",
+        "x-amz-meta-camera": "canon",
+      },
+    });
+  };
+  const adapter = new S3Adapter(baseEnv(), { client: fakeClient({ headError: denied }), presigner, fetchImpl });
+
+  const head = await adapter.headObject(BUCKET, "photos/a.jpg");
+
+  assert.equal(head.exists, true);
+  assert.equal(head.size, 575068, "the total size comes from Content-Range, not the one-byte range");
+  assert.equal(head.contentType, "image/jpeg");
+  assert.equal(head.etag, '"5c8f8da1ac77b79075235f5fb489d92f"');
+  assert.equal(head.modified, "2024-03-30T18:58:49.000Z");
+  assert.deepEqual(head.userMetadata, { camera: "canon" });
+  assert.deepEqual(calls[1], ["https://s3.test/photos/a.jpg", "GET", "bytes=0-0"]);
+});
+
+test("a denied ranged GET is retried through the presigned URL", async () => {
+  const denied = new Error("SignatureDoesNotMatch");
+  denied.$metadata = { httpStatusCode: 403 };
+  const presigner = { presignGet: async () => "https://s3.test/photos/a.jpg" };
+  const fetchImpl = async () =>
+    new Response(new Uint8Array([0xff, 0xd8]), {
+      status: 206,
+      headers: { "content-type": "image/jpeg", "content-range": "bytes 0-1/100" },
+    });
+  const adapter = new S3Adapter(baseEnv(), { client: fakeClient({ getError: denied }), presigner, fetchImpl });
+
+  const result = await adapter.readHeadBytes(BUCKET, "photos/a.jpg", 2);
+
+  assert.deepEqual([...result.bytes], [0xff, 0xd8]);
+  assert.equal(result.contentType, "image/jpeg");
+  assert.equal(result.contentRange, "bytes 0-1/100");
 });
 
 test("readHeadBytes asks for a bounded range and returns the bytes", async () => {

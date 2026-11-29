@@ -130,6 +130,7 @@ button:hover { background: #d3e6fa; }
 .status-complete { background: #e7f6ee; color: #14603c; }
 .status-absent { background: #fdf3e3; color: #7a4b06; }
 .status-truncated { background: #fdeceb; color: var(--danger); }
+.status-malformed { background: #fdeceb; color: var(--danger); }
 .status-unsupported { background: var(--surface-alt); color: var(--muted); }
 .status-inaccessible { background: #fdeceb; color: var(--danger); }
 

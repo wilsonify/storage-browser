@@ -14,11 +14,18 @@ It never writes, moves, rewrites or deletes an object.
 ## What it does
 
 - Browse a bucket by prefix, with breadcrumbs and keyset pagination
-- Responsive thumbnail grid with lazy image loading
-- Full-size viewer in a `<dialog>`, with `/photo` as the no-JS path
+- In an unfiltered root view, the **FOLDERS** section lists every valid,
+  browsable top-level prefix, independent of the photo page's keyset cursor;
+  subfolder folder lists remain page-scoped
+- Responsive thumbnail grid with lazy image loading and compact captions
+- Full-size viewer in a `<dialog>` with previous/next buttons, a position
+  counter and arrow-key navigation; `/photo` remains the no-JS path
 - Per-photo metadata in three clearly separated groups: **S3 object metadata**,
   **image metadata (EXIF)**, and (Phase 2) **application metadata**
-- Previous/next navigation within the page
+- Photo page with image metadata first, the stored-object fields in a collapsed
+  disclosure, “Open original” and download actions, and arrow-key previous/next
+- Previous/next navigation within the page, a skip link, 44 px controls and
+  reduced-motion support
 - Honest bounded-result labels: sorting and filtering apply to the objects
   examined for the page, never to the whole folder
 
@@ -37,7 +44,7 @@ It never writes, moves, rewrites or deletes an object.
 ```bash
 cd photo-browser
 npm install
-npm test                # 102 unit tests, no credentials or network
+npm test                # 112 unit tests, no credentials or network
 npm run verify          # syntax + coverage gate + real Wrangler dry run
 ```
 
@@ -172,9 +179,9 @@ server and has no write path.
 ## Tests
 
 ```bash
-npm test               # node --test: 102 tests
+npm test               # node --test: 112 tests
 npm run test:coverage  # same suite with the 80/80/80 gate
-npm run test:e2e       # real Worker in workerd against a mock S3 (73 checks)
+npm run test:e2e       # real Worker in workerd against a mock S3 (92 checks)
 npm run check:deploy   # real Wrangler bundle dry run
 npm run bench:presign  # presigning CPU benchmark inside workerd
 ```
@@ -237,8 +244,8 @@ The suite asserts, among other things, that:
 ## Cloudflare Workers Free
 
 Hosting fits the Free plan as implemented and measured here: no KV, D1, R2,
-Durable Objects, Queues or paid features, a 753 KiB worker bundle
-(150 KiB gzip), and presigning measured at ~1 ms for a 48-tile page in workerd.
+Durable Objects, Queues or paid features, a 765 KiB worker bundle
+(153 KiB gzip), and presigning measured at ~1 ms for a 48-tile page in workerd.
 
 The limits that shape the design:
 
@@ -246,7 +253,7 @@ The limits that shape the design:
 | --- | --- | --- |
 | Requests | 100,000/day | Every page view is one Worker request; CSS and JS also pass through the Worker because they are authenticated. Images do **not**. |
 | CPU | 10 ms per request | Presigning a full page costs ~1 ms. Lists and XML parsing dominate the rest; not measured in production. |
-| Subrequests | 50 per invocation | Browse uses 1 (5 with a filter); a photo page uses 3. The Worker caps itself at 30. |
+| Subrequests | 50 per invocation | Browse uses 1 (5 with a filter); an unfiltered root adds a 1,000-key folder scan only when the first listing is truncated or a cursor is in use. A photo page uses 3. The Worker caps itself at 30. |
 | Script size | 64 MiB | 0.75 MiB. |
 | Static assets | 20,000 files, free | Two files. Because the Worker authenticates first, asset responses are Worker requests, not free asset requests. |
 
@@ -257,6 +264,12 @@ Exceeding these fails the request; on the Free plan it never bills.
 - **Sorting and filtering are page-scoped.** S3 lists in ascending key order only,
   so "sort by size" reorders the objects on this page. A filter scans at most five
   listing pages (1,000 objects) and the page says so.
+- **Root FOLDERS is exhaustive within the request budget.** An unfiltered root
+  page uses the first listing when it already covered the whole level; otherwise
+  it scans the top level until S3 reports it exhausted, 1,000 keys per call,
+  inside the 30-subrequest cap. If the scan cannot finish (budget, page limit or
+  a missing cursor), the section says so and does not claim completeness.
+  Subfolder FOLDERS lists remain page-scoped.
 - **No folder-wide search.** There is no index, by design; adding one is Phase 2+
   work and needs the metadata document.
 - **Thumbnails are not generated.** S3 has no on-demand resize. By default the
@@ -274,20 +287,25 @@ Exceeding these fails the request; on the Free plan it never bills.
 - **No metadata editing yet.** Descriptions, tags and favourites are specified in
   [ARCHITECTURE.md](../docs/photo-browser/ARCHITECTURE.md#phase-2-specification-not-implemented)
   and [PLAN.md](../docs/photo-browser/PLAN.md#phase-2-requirements-not-implemented), and not implemented.
-- **No live verification in this repository.** No Cloudflare account, Access
-  tenant, AWS keys or bucket were used. Verified locally in workerd: the full
-  browse and photo matrix against a mock S3 that validates every signature
-  (`npm run test:e2e`), boot, the fail-closed `401`, `405`/`404` handling,
-  `/api/health`, and `/styles.css` plus `/viewer.js` through the real `ASSETS`
-  binding with correct content types. Not exercised: a real Access sign-in, a real
-  S3 bucket and its permissions, and production CPU.
+- **Live verification covers this deployment only.** The Worker was exercised
+  live against the real bucket through an authenticated Access session: browse,
+  folder and photo pages, the lightbox and its close paths, arrow-key handlers,
+  the 1440 px and 390 px layouts, and presigned image GETs. The offline suite is
+  still the regression gate: the full browse and photo matrix against a mock S3
+  that validates every signature (`npm run test:e2e`), the fail-closed `401`,
+  `405`/`404` handling, `/api/health`, and `/styles.css` plus `/viewer.js`
+  through the real `ASSETS` binding. That live pass predates the exhaustive root
+  FOLDERS scan; the scan is covered by the offline unit and e2e suites, not by a
+  new live deployment. Not exercised: a fresh interactive Access sign-in, IAM
+  policy changes, and production CPU.
 - **`fav=` and `tag=` are not filters in Phase 1.** They are accepted so a Phase 2
   link is not rejected, and the notice says explicitly that they need application
   metadata and were not applied. Nothing pretends to filter by them.
 - **A tile can still point at an object the bucket will not serve.** The listing
   does not `HEAD` every object (that would be 48 extra subrequests), so a denied or
-  just-deleted object can appear in the grid; `viewer.js` replaces the failed
-  thumbnail with the same "no preview" placeholder, and without JavaScript the
+  just-deleted object can appear in the grid; `viewer.js` tries the original URL
+  once (when a thumbnail prefix is configured), then replaces the failed
+  thumbnail with the same "no preview" placeholder. Without JavaScript the
   browser shows its own broken-image marker for that tile only.
 - **No CI wiring.** `.github/workflows/quality.yml` still runs `s3-browser` only;
   `npm run verify` is the gate for this app.

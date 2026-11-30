@@ -28,6 +28,7 @@ import {
   assertBrowsablePrefix,
   breadcrumbs,
   browseHref,
+  collectFolderLevel,
   collectPage,
   describeListNotice,
   isReservedPrefix,
@@ -40,6 +41,7 @@ import {
 } from "./photos.mjs";
 import {
   formatBytes,
+  formatShortDate,
   formatTimestamp,
   isPreviewable,
   renderBrowsePage,
@@ -228,6 +230,23 @@ function listingAdapter(adapter) {
   return (args) => adapter.listPage(args);
 }
 
+const FOLDER_SCAN_STOP_REASONS = {
+  budget: "the per-invocation storage budget ran out",
+  "page-cap": "the listing-page limit was reached",
+  "no-cursor": "S3 reported more results without a cursor",
+};
+
+/** The notice owns the stop reason so an incomplete scan is never mislabelled. */
+function folderScanNotice(scan) {
+  if (!scan || scan.complete) return null;
+  const reason = FOLDER_SCAN_STOP_REASONS[scan.stopReason] || "the listing did not finish";
+  const when =
+    scan.scannedPages === 0
+      ? "before it could make a listing call"
+      : `after ${scan.scannedPages} listing page${scan.scannedPages === 1 ? "" : "s"}`;
+  return `The top-level folder scan stopped ${when} because ${reason}, so this list may be incomplete.`;
+}
+
 async function renderBrowse({ env, url, getAdapter, getPresigner }) {
   const pageSize = parsePageSize(env.PAGE_SIZE);
   const params = parseBrowseParams(url.searchParams, { pageSize });
@@ -237,6 +256,7 @@ async function renderBrowse({ env, url, getAdapter, getPresigner }) {
   // malformed request never constructs an S3 client.
   const adapter = getAdapter();
   const budget = new SubrequestBudget(MAX_SUBREQUESTS_PER_INVOCATION);
+  const reservedPrefix = metadataPrefix(env);
   const page = await collectPage({
     listPage: listingAdapter(adapter),
     prefix: params.prefix,
@@ -244,8 +264,27 @@ async function renderBrowse({ env, url, getAdapter, getPresigner }) {
     q: params.q,
     pageSize,
     budget,
-    reservedPrefix: metadataPrefix(env),
+    reservedPrefix,
   });
+
+  // A folder section is not page-scoped the way the photo grid is. On the
+  // unfiltered root, walk the whole top level so every visible prefix is shown
+  // even on the first photo page (and on later cursor pages). Subfolder pages
+  // keep the existing page's common prefixes, and a filter still skips folders.
+  // A first listing that already covered the whole level needs no second pass.
+  const needsFolderScan =
+    params.prefix === "" &&
+    !page.filtered &&
+    (Boolean(params.cursor) || !page.firstListingComplete);
+  const folderLevel = needsFolderScan
+    ? await collectFolderLevel({
+        listPage: listingAdapter(adapter),
+        prefix: params.prefix,
+        budget,
+        reservedPrefix,
+      })
+    : null;
+  const folderList = folderLevel ? folderLevel.folders : page.folders;
 
   const presigner = getPresigner();
   const files = sortFiles(page.files, params.sort, params.order);
@@ -266,6 +305,7 @@ async function renderBrowse({ env, url, getAdapter, getPresigner }) {
       previewUrl,
       fullUrl,
       sizeLabel: formatBytes(file.size),
+      shortDateLabel: formatShortDate(file.modified),
       modifiedLabel: formatTimestamp(file.modified),
     });
   }
@@ -275,8 +315,12 @@ async function renderBrowse({ env, url, getAdapter, getPresigner }) {
     href: browseHref({ prefix: crumb.prefix }),
   }));
 
+  const folderName = params.prefix ? params.prefix.replace(/\/$/, "").split("/").pop() : "";
+  const hasActiveParams =
+    Boolean(params.cursor || params.q || params.tag || params.fav) || params.sort !== "name" || params.order !== "asc";
+
   return {
-    title: params.prefix ? `/${params.prefix.replace(/\/$/, "")}` : "All photos",
+    title: folderName || "All photos",
     crumbs,
     toolbar: {
       action: "/browse",
@@ -284,7 +328,9 @@ async function renderBrowse({ env, url, getAdapter, getPresigner }) {
       q: params.q,
       sort: params.sort,
       order: params.order,
-      resetHref: browseHref({ prefix: params.prefix }),
+      // Reset is only rendered when it would change the request; on the plain
+      // first page it is a no-op link.
+      resetHref: hasActiveParams ? browseHref({ prefix: params.prefix }) : null,
     },
     notice: describeListNotice({ ...page, files }, {
       sort: params.sort,
@@ -293,7 +339,8 @@ async function renderBrowse({ env, url, getAdapter, getPresigner }) {
       tag: params.tag,
       fav: params.fav,
     }),
-    folders: page.folders.map((folder) => ({ name: folder.name, href: browseHref({ prefix: folder.prefix }) })),
+    folders: folderList.map((folder) => ({ name: folder.name, href: browseHref({ prefix: folder.prefix }) })),
+    folderNotice: folderScanNotice(folderLevel),
     files: tiles,
     emptyMessage: page.filtered
       ? "No photos matched this filter in the objects examined."
@@ -310,14 +357,19 @@ async function renderBrowse({ env, url, getAdapter, getPresigner }) {
             order: params.order,
           })
         : null,
-    firstHref: browseHref({
-      prefix: params.prefix,
-      q: params.q,
-      tag: params.tag,
-      fav: params.fav,
-      sort: params.sort,
-      order: params.order,
-    }),
+    // "First page" resets the keyset cursor. Without a cursor it would link to
+    // the page you are already on, so it is not rendered at all.
+    firstHref: params.cursor
+      ? browseHref({
+          prefix: params.prefix,
+          q: params.q,
+          tag: params.tag,
+          fav: params.fav,
+          sort: params.sort,
+          order: params.order,
+        })
+      : null,
+    clearHref: page.filtered ? browseHref({ prefix: params.prefix, sort: params.sort, order: params.order }) : null,
     filtered: page.filtered,
   };
 }

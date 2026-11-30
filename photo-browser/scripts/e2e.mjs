@@ -114,6 +114,12 @@ function fixtures() {
   }
   add("scan/z-needle.jpg", buildJpeg({ tiff: null, width: 8, height: 8 }));
 
+  // Enough late-sorting top-level folders to push some past the first PAGE_SIZE
+  // entries. The FOLDERS section must still list all of them on page 1.
+  for (let index = 0; index < 10; index += 1) {
+    add(`z-archive-${String(index).padStart(2, "0")}/IMG.jpg`, buildJpeg({ tiff: null, width: 8, height: 8 }));
+  }
+
   // Reserved metadata namespace: must never appear in a listing or be browsable.
   add(".photo-browser/folders/abc.json", new TextEncoder().encode("{}"), { contentType: "application/json" });
 
@@ -318,6 +324,34 @@ try {
   );
   check("reserved metadata prefix is hidden", !root.html.includes(".photo-browser"), "the reserved folder leaked into the listing");
   check("root notice states S3 order", /ascending key order/.test(root.html));
+  check("page shell has a skip link and landmarks", /class="skip-link" href="#main"/.test(root.html) && /<main id="main">/.test(root.html));
+  check("folders and photos have quiet section labels", /id="folders-heading">Folders<\/h2>/.test(root.html));
+  check("the plain first page has no no-op Reset link", !/class="reset"/.test(root.html));
+
+  const rootFolderList = firstMatch(root.html, /<ul class="folders">([\s\S]*?)<\/ul>/);
+  const rootFolderLinks = (rootFolderList?.match(/<li><a /g) || []).length;
+  check(
+    "root FOLDERS lists every top-level folder, including ones past page 1",
+    rootFolderLinks === 13 && /href="\/browse\?prefix=z-archive-09%2F"/.test(rootFolderList || ""),
+    `${rootFolderLinks} folder links`,
+  );
+
+  const rootNextHref = firstMatch(root.html, /<a class="next" rel="next" href="([^"]+)"/);
+  check(
+    "root page 1 offers a cursor link for page 2",
+    Boolean(rootNextHref) && /after=/.test(rootNextHref),
+    rootNextHref || "no next link on the root page",
+  );
+  const rootPage2 = await page(unescapeAttribute(rootNextHref || "/browse"));
+  const rootPage2FolderList = firstMatch(rootPage2.html, /<ul class="folders">([\s\S]*?)<\/ul>/);
+  const rootPage2FolderLinks = (rootPage2FolderList?.match(/<li><a /g) || []).length;
+  check("root page 2 returns 200", rootPage2.status === 200, `status ${rootPage2.status}`);
+  check(
+    "root page 2 still lists every top-level folder",
+    rootPage2FolderLinks === 13 && /href="\/browse\?prefix=bulk%2F"/.test(rootPage2FolderList || ""),
+    `${rootPage2FolderLinks} folder links`,
+  );
+  check("root page 2 keeps the reserved metadata prefix hidden", !rootPage2.html.includes(".photo-browser"));
 
   /* --- sub-prefix -------------------------------------------------------- */
   const photos = await page("/browse?prefix=photos%2F");
@@ -328,6 +362,22 @@ try {
   check("tile images are lazy and no-referrer", /<img src="[^"]+" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer">/.test(photos.html));
   check("grid has tiles for every file", (photos.html.match(/class="tile"/g) || []).length === 6, `${(photos.html.match(/class="tile"/g) || []).length} tiles`);
   check("non-previewable file gets a placeholder tile", /tile-placeholder/.test(photos.html), "note.txt has no placeholder");
+  check(
+    "tiles show a compact UTC date with the full value in a title",
+    /<span class="tile-meta" title="2024-05-01 10:00:00 UTC">[^<]*1 May 2024<\/span>/.test(photos.html),
+    "tile caption is missing the short date or full title",
+  );
+  check(
+    "grid has a labelled Photos section",
+    /id="photos-heading">Photos<\/h2>/.test(photos.html),
+  );
+  check(
+    "lightbox has previous, next, a counter and a failure placeholder",
+    /id="viewer-prev"/.test(photos.html) &&
+      /id="viewer-next"/.test(photos.html) &&
+      /id="viewer-counter"/.test(photos.html) &&
+      /id="viewer-fallback"/.test(photos.html),
+  );
 
   const tileUrl = firstMatch(photos.html, /<img src="([^"]*photos\/IMG_0001\.JPG[^"]*)"/);
   check("tile uses a presigned URL on the mock", Boolean(tileUrl) && tileUrl.includes("X-Amz-Signature=") && tileUrl.startsWith(mock.origin));
@@ -337,18 +387,20 @@ try {
   check("page 1 shows a full page", (page1.html.match(/class="tile"/g) || []).length === PAGE_SIZE);
   const nextHref = firstMatch(page1.html, /<a class="next" rel="next" href="([^"]+)"/);
   check("page 1 offers a Next link with a keyset cursor", Boolean(nextHref) && /after=bulk%2F12\.jpg/.test(nextHref), nextHref || "no next link");
-  check("page 1 offers a First page link", /<a class="first" href="\/browse\?prefix=bulk%2F">First page<\/a>/.test(page1.html));
+  check("page 1 has no no-op First page link", !/<a class="first"/.test(page1.html));
 
   const page2 = await page(unescapeAttribute(nextHref || "/browse?prefix=bulk%2F"));
   check("page 2 returns 200", page2.status === 200, `status ${page2.status}`);
   check("page 2 shows the remainder", (page2.html.match(/class="tile"/g) || []).length === 20 - PAGE_SIZE);
   check("page 2 says the listing ended", /End of this listing/.test(page2.html));
   check("page 2 has no Next link", !/class="next"/.test(page2.html));
+  check("page 2 offers a First page link", /<a class="first" href="\/browse\?prefix=bulk%2F">First page<\/a>/.test(page2.html));
 
   /* --- in-page sort ------------------------------------------------------ */
   const sorted = await page("/browse?prefix=bulk%2F&sort=size&order=desc");
   check("sort label states the page bound and object count", /sorted within this page \(12 objects\)/.test(sorted.html), "missing 'sorted within this page (12 objects)'");
   check("sort label denies folder-wide coverage", /not across the folder/.test(sorted.html));
+  check("sort offers a Reset link", /<a class="reset" href="\/browse\?prefix=bulk%2F">Reset<\/a>/.test(sorted.html));
 
   /* --- filters ----------------------------------------------------------- */
   const filtered = await page("/browse?prefix=photos%2F&q=IMG");
@@ -361,6 +413,10 @@ try {
   if (process.env.E2E_DEBUG) console.log(`        notice: ${firstMatch(bounded.html, /<p class="notice" role="status">([^<]*)</)}`);
   check("filter stops at the 1,000 object bound", /Matched 0 of 1000 examined objects/.test(bounded.html), "scan bound not reported");
   check("filter admits the bound hid possible matches", /scan stopped at that limit/.test(bounded.html));
+  check(
+    "filtered empty state offers Clear filter without changing the folder",
+    /<a class="button" href="\/browse\?prefix=scan%2F">Clear filter<\/a>/.test(bounded.html),
+  );
 
   const fav = await page("/browse?prefix=photos%2F&fav=1");
   check("fav is reported as not applied", /Not applied: the favourite filter needs Phase 2/.test(fav.html), "fav was silently ignored");
@@ -375,6 +431,14 @@ try {
   check("photo page has the image panel", /Image metadata/.test(withExif.html));
   check("photo page has the Phase 2 placeholder", /Application metadata/.test(withExif.html) && /Phase 2/.test(withExif.html));
   check("EXIF fields are read", /EOS R6/.test(withExif.html) && /RF 50mm F1\.8 STM/.test(withExif.html));
+  check("image metadata comes before the stored-object panel", withExif.html.indexOf("Image metadata") < withExif.html.indexOf("Stored object"));
+  check("stored object fields are in a collapsed disclosure", /<details class="panel disclosure">/.test(withExif.html));
+  check(
+    "photo page offers Open original in a new tab",
+    /<a href="[^"]*photos\/IMG_0001\.JPG[^"]*" target="_blank" rel="noopener noreferrer">Open original<\/a>/.test(withExif.html),
+    "missing the Open original action",
+  );
+  check("photo page has a JS-only keyboard hint", /class="photo-hint"/.test(withExif.html));
   check("GPS is rendered on the private page", /<dt>GPS<\/dt><dd>(?!unavailable)[^<]+<\/dd>/.test(withExif.html), "GPS row missing or unavailable");
   check("S3 user metadata is shown", /spring-trip/.test(withExif.html));
   // S3 lists by UTF-8 byte order, so CLIP.HEIC precedes IMG_0001.JPG.
@@ -410,6 +474,7 @@ try {
   check("inaccessible object renders no <img>", !/class="photo-image"/.test(denied.html));
   check("inaccessible object says unavailable", /<dt>Size<\/dt><dd>unavailable<\/dd>/.test(denied.html) && /<dt>ETag<\/dt><dd>unavailable<\/dd>/.test(denied.html));
   check("inaccessible object offers no failing download", !/Download the original/.test(denied.html));
+  check("inaccessible object offers no failing original link", !/Open original/.test(denied.html));
 
   /* --- photo: missing object -------------------------------------------- */
   const missing = await page("/photo?key=photos%2Fmissing.jpg&prefix=photos%2F");

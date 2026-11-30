@@ -1,6 +1,6 @@
 // Browse-page domain logic: request parsing, bounded paging, sorting, filtering
-// and labels. Kept free of Worker and S3 imports so the semantics can be tested
-// directly.
+// and labels. No Worker or S3 client construction, so the semantics can be
+// tested directly.
 //
 // The rules the UI must never overstate:
 //   * S3 lists in ascending key order only. Any other order is applied to the
@@ -8,7 +8,7 @@
 //   * A filter inspects a bounded window of objects (one page, or at most
 //     MAX_SCAN_PAGES pages), never the whole folder.
 
-import { normalizeKey, sanitizePrefix, validateCursor } from "./s3.mjs";
+import { MAX_SUBREQUESTS_PER_INVOCATION, normalizeKey, sanitizePrefix, validateCursor } from "./s3.mjs";
 
 export const DEFAULT_PAGE_SIZE = 48;
 export const MIN_PAGE_SIZE = 12;
@@ -17,6 +17,9 @@ export const MAX_SCAN_PAGES = 5;
 export const SCAN_PAGE_SIZE = 200;
 export const MAX_SCANNED_OBJECTS = MAX_SCAN_PAGES * SCAN_PAGE_SIZE;
 export const MAX_FILTER_LENGTH = 100;
+// One ListObjectsV2 call can return at most 1,000 keys. A complete folder list
+// therefore needs one call per 1,000 entries at the level being listed.
+export const FOLDER_SCAN_PAGE_SIZE = 1000;
 
 export const SORT_FIELDS = Object.freeze(["name", "modified", "size"]);
 export const SORT_ORDERS = Object.freeze(["asc", "desc"]);
@@ -103,6 +106,18 @@ export function assertBrowsablePrefix(prefix, env = {}) {
   return prefix;
 }
 
+/** A common prefix is only usable if it is already the exact prefix the app will browse. */
+function isBrowsableFolderPrefix(prefix, reservedPrefix) {
+  if (reservedPrefix && prefix.startsWith(reservedPrefix)) return false;
+  try {
+    // A prefix such as `/photos/`, `photos//` or `photos\2024/` normalises to
+    // something else, so its label and its destination would disagree.
+    return prefix.endsWith("/") && sanitizePrefix(prefix) === prefix;
+  } catch {
+    return false;
+  }
+}
+
 export function matchesFilter(file, query) {
   if (!query) return true;
   return String(file.name || "").toLowerCase().includes(query.toLowerCase());
@@ -147,6 +162,8 @@ export async function collectPage({
   const page = {
     files: [],
     folders: [],
+    // Additive metadata for the root folder section; the photo fields are unchanged.
+    firstListingComplete: false,
     examined: 0,
     scannedPages: 0,
     hasMore: false,
@@ -162,7 +179,10 @@ export async function collectPage({
     page.scannedPages += 1;
 
     if (index === 0 && !filtered) {
-      page.folders = listing.folders.filter((folder) => !folder.prefix.startsWith(reservedPrefix));
+      page.folders = listing.folders.filter((folder) => isBrowsableFolderPrefix(folder.prefix, reservedPrefix));
+      // This listing covered the whole level, so its common prefixes are the
+      // complete folder list. A truncated listing only proves the first page.
+      page.firstListingComplete = !listing.isTruncated;
     }
 
     let reachedPageSize = false;
@@ -195,6 +215,77 @@ export async function collectPage({
   }
 
   return page;
+}
+
+/**
+ * Collects every common prefix at one level, independently of the photo page.
+ *
+ * S3 returns common prefixes and files together in a key-ordered, MaxKeys-
+ * limited listing, so a single page cannot promise a complete folder list. This
+ * walks from the beginning until S3 reports the listing exhausted, using 1,000
+ * keys per call. It shares the request's subrequest budget: if the budget runs
+ * out first, `complete` is false and the caller must say the list may be
+ * incomplete.
+ */
+export async function collectFolderLevel({
+  listPage,
+  prefix = "",
+  budget,
+  reservedPrefix = ".photo-browser/",
+}) {
+  const folders = [];
+  const seen = new Set();
+  let cursor;
+  let scannedPages = 0;
+  let complete = false;
+  let stopReason = "page-cap";
+
+  const remaining = Number.isFinite(budget?.remaining)
+    ? budget.remaining
+    : MAX_SUBREQUESTS_PER_INVOCATION;
+  const maxPages = Math.min(MAX_SUBREQUESTS_PER_INVOCATION, remaining);
+
+  for (let index = 0; index < maxPages; index += 1) {
+    if (budget && Number.isFinite(budget.remaining) && budget.remaining <= 0) {
+      stopReason = "budget";
+      break;
+    }
+
+    const listing = await listPage({
+      prefix,
+      cursor,
+      maxKeys: FOLDER_SCAN_PAGE_SIZE,
+      budget,
+    });
+    scannedPages += 1;
+
+    for (const folder of listing.folders) {
+      if (!isBrowsableFolderPrefix(folder.prefix, reservedPrefix)) continue;
+      if (seen.has(folder.prefix)) continue;
+      seen.add(folder.prefix);
+      folders.push(folder);
+    }
+
+    if (!listing.isTruncated) {
+      complete = true;
+      stopReason = "complete";
+      break;
+    }
+    if (!listing.nextCursor) {
+      stopReason = "no-cursor";
+      break;
+    }
+    cursor = listing.nextCursor;
+  }
+
+  // The budget can run out during the last allowed call, so inspect it after
+  // the loop as well. Only a page-cap stop is relabelled: a no-cursor stop on
+  // the same call is still a no-cursor stop, even if the budget is now empty.
+  if (!complete && stopReason === "page-cap" && budget && Number.isFinite(budget.remaining) && budget.remaining <= 0) {
+    stopReason = "budget";
+  }
+
+  return { folders, complete, scannedPages, stopReason };
 }
 
 export function breadcrumbs(prefix) {

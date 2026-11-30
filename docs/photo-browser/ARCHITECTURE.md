@@ -51,7 +51,7 @@ by error name and status only.
 
 ## Pagination, sorting, filtering
 
-One page is one `ListObjectsV2`:
+One photo page is one `ListObjectsV2` (plus the root folder scan noted below):
 
 ```
 Prefix=<prefix>  Delimiter=/  MaxKeys=<12..120, default 48>  StartAfter=<cursor>
@@ -73,8 +73,16 @@ Prefix=<prefix>  Delimiter=/  MaxKeys=<12..120, default 48>  StartAfter=<cursor>
   pages of 200 objects (1,000 objects) from the cursor, accumulating matches until
   one page is full. The notice states how many objects were examined, that the
   whole folder is never covered, and that subfolders are skipped while filtering.
-- **Folders** appear as common prefixes and are only listed in an unfiltered view.
-  The reserved metadata prefix is filtered out and can never be browsed.
+- **Folder lists are complete at the root, page-scoped below it.** An unfiltered
+  root request uses its first listing when that listing already covered the
+  whole level; otherwise (or when a cursor is in use) it scans the top level
+  with `Delimiter=/`, 1,000 keys per call, until `IsTruncated` is false, so
+  **FOLDERS** lists every valid, browsable top-level prefix regardless of the
+  photo page's cursor. The scan shares the 30-subrequest budget; if it cannot finish
+  (budget, page limit or a missing cursor), the section says the list may be
+  incomplete. Subfolder pages keep the common prefixes from their current
+  listing page. Folders are only listed in an unfiltered view; the reserved
+  metadata prefix is filtered out and can never be browsed.
 
 ## Photo identity and the metadata model
 
@@ -215,7 +223,7 @@ Presigned URLs expire after 15 minutes and are scoped to one key and `GET`.
 
 | Route | Subrequests | Notes |
 | --- | --- | --- |
-| `GET /browse` | 1 | 5 with a filter active (the documented scan bound) |
+| `GET /browse` | 1 + folder scan | 5 with a filter active (the documented scan bound, no folder scan); an unfiltered root adds the scan only when its first listing is truncated or a cursor is in use, one 1,000-key listing per scan page, inside the 30-call cap |
 | `GET /photo` | 3 | `HeadObject` + ranged `GetObject` + one listing for prev/next |
 | `GET /api/health` | 0 | |
 | Images | 0 Worker requests | Browser ↔ S3 directly |

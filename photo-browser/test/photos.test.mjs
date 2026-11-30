@@ -1,12 +1,15 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
+import { createMemoryS3 } from "./helpers.mjs";
 import {
+  FOLDER_SCAN_PAGE_SIZE,
   MAX_SCANNED_OBJECTS,
   MAX_SCAN_PAGES,
   assertBrowsablePrefix,
   breadcrumbs,
   browseHref,
+  collectFolderLevel,
   collectPage,
   describeListNotice,
   isReservedPrefix,
@@ -108,6 +111,7 @@ test("one page without a filter is exactly one listing call", async () => {
   assert.equal(calls[0].maxKeys, 48);
   assert.equal(page.files.length, 2);
   assert.equal(page.folders.length, 1);
+  assert.equal(page.firstListingComplete, true);
   assert.equal(page.hasMore, false);
   assert.equal(page.nextCursor, null);
   assert.equal(page.filtered, false);
@@ -123,6 +127,7 @@ test("a full page reports how to continue, using the last examined key", async (
   });
 
   assert.equal(page.files.length, 2);
+  assert.equal(page.firstListingComplete, false);
   assert.equal(page.hasMore, true);
   assert.equal(page.nextCursor, "b.jpg");
 });
@@ -181,6 +186,10 @@ test("the reserved prefix is filtered out of a folder listing", async () => {
     listPage: async () => listing({
       folders: [
         { type: "folder", prefix: ".photo-browser/", name: ".photo-browser" },
+        { type: "folder", prefix: "../", name: ".." },
+        { type: "folder", prefix: "/photos/", name: "/photos" },
+        { type: "folder", prefix: "photos//", name: "photos/" },
+        { type: "folder", prefix: "photos\\2024/", name: "photos\\2024" },
         { type: "folder", prefix: "photos/", name: "photos" },
       ],
     }),
@@ -192,6 +201,131 @@ test("the reserved prefix is filtered out of a folder listing", async () => {
   });
 
   assert.deepEqual(page.folders.map((folder) => folder.name), ["photos"]);
+});
+
+test("a folder scan walks every page and filters the reserved prefix", async () => {
+  const calls = [];
+  const pages = [
+    listing({
+      folders: [
+        { type: "folder", prefix: ".photo-browser/", name: ".photo-browser" },
+        { type: "folder", prefix: "../", name: ".." },
+        { type: "folder", prefix: "/photos/", name: "/photos" },
+        { type: "folder", prefix: "photos//", name: "photos/" },
+        { type: "folder", prefix: "photos\\2024/", name: "photos\\2024" },
+        { type: "folder", prefix: "a/", name: "a" },
+      ],
+      isTruncated: true,
+      nextCursor: "a/",
+    }),
+    listing({
+      folders: [
+        { type: "folder", prefix: "b/", name: "b" },
+        { type: "folder", prefix: "c/", name: "c" },
+      ],
+    }),
+  ];
+
+  const result = await collectFolderLevel({
+    listPage: async (args) => {
+      calls.push(args);
+      return pages.shift();
+    },
+    prefix: "",
+    budget: { remaining: 10 },
+    reservedPrefix: ".photo-browser/",
+  });
+
+  assert.deepEqual(result.folders.map((folder) => folder.name), ["a", "b", "c"]);
+  assert.equal(result.complete, true);
+  assert.equal(result.stopReason, "complete");
+  assert.equal(result.scannedPages, 2);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].maxKeys, FOLDER_SCAN_PAGE_SIZE);
+  assert.equal(calls[0].cursor, undefined);
+  assert.equal(calls[1].cursor, "a/");
+});
+
+test("a folder scan reports an incomplete list when the budget runs out", async () => {
+  const scanBudget = {
+    remaining: 1,
+    take() {
+      this.remaining -= 1;
+      return true;
+    },
+  };
+
+  const result = await collectFolderLevel({
+    listPage: async ({ budget: current }) => {
+      current.take();
+      return listing({
+        folders: [{ type: "folder", prefix: "only/", name: "only" }],
+        isTruncated: true,
+        nextCursor: "only/",
+      });
+    },
+    prefix: "",
+    budget: scanBudget,
+    reservedPrefix: ".photo-browser/",
+  });
+
+  assert.deepEqual(result.folders.map((folder) => folder.name), ["only"]);
+  assert.equal(result.complete, false);
+  assert.equal(result.stopReason, "budget");
+  assert.equal(result.scannedPages, 1);
+  assert.equal(scanBudget.remaining, 0);
+});
+
+test("a truncated folder listing without a cursor cannot claim completeness", async () => {
+  const scanBudget = {
+    remaining: 1,
+    take() {
+      this.remaining -= 1;
+      return true;
+    },
+  };
+  const result = await collectFolderLevel({
+    listPage: async ({ budget: current }) => {
+      current.take();
+      return listing({
+        folders: [{ type: "folder", prefix: "only/", name: "only" }],
+        isTruncated: true,
+        nextCursor: null,
+      });
+    },
+    prefix: "",
+    budget: scanBudget,
+    reservedPrefix: ".photo-browser/",
+  });
+
+  assert.deepEqual(result.folders.map((folder) => folder.name), ["only"]);
+  assert.equal(result.complete, false);
+  assert.equal(result.stopReason, "no-cursor", "an exhausted budget must not relabel a no-cursor stop");
+  assert.equal(result.scannedPages, 1);
+  assert.equal(scanBudget.remaining, 0);
+});
+
+test("a folder scan crosses the 1,000-key listing boundary", async () => {
+  const objects = Array.from({ length: 1005 }, (_, index) => ({
+    key: `album-${String(index).padStart(4, "0")}/photo.jpg`,
+    size: 1,
+    modified: "2024-05-01T00:00:00.000Z",
+  }));
+  const memory = createMemoryS3({ objects });
+
+  const result = await collectFolderLevel({
+    listPage: (args) => memory.listPage(args),
+    prefix: "",
+    budget: { remaining: 10 },
+    reservedPrefix: ".photo-browser/",
+  });
+
+  assert.equal(result.folders.length, 1005);
+  assert.equal(result.complete, true);
+  assert.equal(result.stopReason, "complete");
+  assert.equal(result.scannedPages, 2);
+  assert.equal(memory.calls.filter((call) => call.type === "listPage").length, 2);
+  assert.equal(memory.calls[1].cursor, "album-0999/");
 });
 
 test("sorting is applied to the loaded page only", () => {

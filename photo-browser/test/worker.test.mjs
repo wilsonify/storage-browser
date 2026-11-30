@@ -137,9 +137,84 @@ test("a folder page lists folders and files with presigned image URLs", async ()
   assert.match(body, /IMG_0001\.JPG/);
   assert.match(body, /no preview/, "a non-image file gets a placeholder, not a broken image");
   assert.doesNotMatch(body, /src="\/photos/, "images never point at the Worker");
+
+  // Captions stay compact: a short UTC date, with the full value kept in the title.
+  assert.match(body, /<span class="tile-name" title="IMG_0001\.JPG">IMG_0001\.JPG<\/span>/);
+  assert.match(body, /<span class="tile-meta" title="2024-05-01 10:00:00 UTC">[^<]*1 May 2024<\/span>/);
+
+  // The viewer is server-rendered progressive enhancement; without JS the tile
+  // links still reach /photo.
+  assert.match(body, /<dialog id="viewer" class="viewer-dialog"/);
+  assert.match(body, /id="viewer-prev"/);
+  assert.match(body, /id="viewer-next"/);
+  assert.match(body, /id="viewer-counter"/);
+  assert.match(body, /id="viewer-fallback"/);
+  assert.match(body, /class="skip-link" href="#main"/);
 });
 
-test("pagination continues with a keyset cursor and offers a first-page link", async () => {
+test("the root FOLDERS section lists every top-level prefix on every page", async () => {
+  const albums = Array.from({ length: 14 }, (_, index) =>
+    imageObject(`album-${String(index).padStart(2, "0")}/photo.jpg`, buildJpeg({ width: 8, height: 8 })),
+  );
+  const agent = build({ objects: [...galleryObjects(), ...albums] });
+  const env = baseEnv({ PAGE_SIZE: "12" });
+
+  const first = await call(agent.handler, "/browse", { env });
+  const firstBody = await first.text();
+  assert.equal(first.status, 200);
+  assert.match(firstBody, /href="\/browse\?prefix=album-00%2F"/);
+  assert.match(firstBody, /href="\/browse\?prefix=album-13%2F"/, "a folder past the first photo page is still listed");
+  assert.match(firstBody, /href="\/browse\?prefix=photos%2F"/);
+  assert.doesNotMatch(firstBody, /\.photo-browser/);
+  assert.doesNotMatch(firstBody, /The top-level folder scan stopped/);
+  assert.equal(
+    (firstBody.match(/<li><a href="\/browse\?prefix=/g) || []).length,
+    15,
+    "the first page lists every visible top-level folder",
+  );
+
+  const next = firstBody.match(/<a class="next" rel="next" href="([^"]+)"/);
+  assert.ok(next, "the root first page links to the next photo page");
+  assert.match(next[1], /after=/, "the next link must carry a cursor, not repeat page 1");
+  const secondBody = await (
+    await call(agent.handler, next[1].replace(/&amp;/g, "&"), { env })
+  ).text();
+  assert.match(secondBody, /href="\/browse\?prefix=album-00%2F"/, "a later page still lists folders before its cursor");
+  assert.match(secondBody, /href="\/browse\?prefix=album-13%2F"/);
+  assert.doesNotMatch(secondBody, /\.photo-browser/);
+  assert.equal(
+    (secondBody.match(/<li><a href="\/browse\?prefix=/g) || []).length,
+    15,
+    "a later page keeps the complete top-level folder list",
+  );
+});
+
+test("an unfinished folder scan is disclosed even when it found no folders", async () => {
+  let calls = 0;
+  const adapter = {
+    async listPage() {
+      calls += 1;
+      if (calls === 1) {
+        return { folders: [], files: [], isTruncated: true, nextCursor: "root-cursor" };
+      }
+      return { folders: [], files: [], isTruncated: true, nextCursor: null };
+    },
+  };
+  const agent = build({ createAdapter: () => adapter });
+
+  const response = await call(agent.handler, "/browse", { env: baseEnv() });
+  const body = await response.text();
+
+  assert.equal(response.status, 200);
+  assert.equal(calls, 2, "the page listing then the folder scan");
+  assert.match(body, /id="folders-heading">Folders<\/h2>/);
+  assert.match(body, /S3 reported more results without a cursor/);
+  assert.match(body, /this list may be incomplete/);
+  assert.doesNotMatch(body, /per-invocation storage budget/, "the cause must not be guessed");
+  assert.doesNotMatch(body, /<ul class="folders">/);
+});
+
+test("pagination continues with a keyset cursor and offers a first-page link away from the start", async () => {
   const objects = Array.from({ length: 14 }, (_, index) =>
     imageObject(`photos/IMG_${String(index + 1).padStart(4, "0")}.JPG`, buildJpeg({ width: 10, height: 10 })),
   );
@@ -151,13 +226,30 @@ test("pagination continues with a keyset cursor and offers a first-page link", a
   assert.equal(first.status, 200);
   assert.match(firstBody, /rel="next"/);
   assert.match(firstBody, /href="\/browse\?prefix=photos%2F&amp;after=photos%2FIMG_0012\.JPG"/);
-  assert.match(firstBody, /First page/);
+  assert.doesNotMatch(firstBody, /First page/, "the first page has no no-op first-page link");
 
   const second = await call(agent.handler, "/browse?prefix=photos%2F&after=photos%2FIMG_0012.JPG", { env });
   const secondBody = await second.text();
   assert.match(secondBody, /IMG_0013\.JPG/);
   assert.match(secondBody, /IMG_0014\.JPG/);
   assert.doesNotMatch(secondBody, /IMG_0001\.JPG/, "a cursor must not repeat earlier objects");
+  assert.match(secondBody, /<a class="first" href="\/browse\?prefix=photos%2F">First page<\/a>/);
+});
+
+test("a filtered later page offers a first-page link that keeps the filter", async () => {
+  const objects = Array.from({ length: 14 }, (_, index) =>
+    imageObject(`photos/IMG_${String(index + 1).padStart(4, "0")}.JPG`, buildJpeg({ width: 10, height: 10 })),
+  );
+  const agent = build({ objects });
+  const env = baseEnv({ PAGE_SIZE: "12" });
+
+  const first = await (await call(agent.handler, "/browse?prefix=photos%2F&q=IMG", { env })).text();
+  const next = first.match(/<a class="next" rel="next" href="([^"]+)"/);
+  assert.ok(next, "the filtered first page has a next link");
+
+  const second = await (await call(agent.handler, next[1].replace(/&amp;/g, "&"), { env })).text();
+  assert.match(second, /IMG_0013\.JPG/);
+  assert.match(second, /<a class="first" href="\/browse\?prefix=photos%2F&amp;q=IMG">First page<\/a>/);
 });
 
 test("an empty folder says so, and a filtered miss explains the bound", async () => {
@@ -173,6 +265,19 @@ test("an empty folder says so, and a filtered miss explains the bound", async ()
   assert.match(filteredBody, /never the whole folder/);
   assert.match(filteredBody, /No photos matched this filter/);
   assert.match(filteredBody, /subfolders are skipped/);
+  assert.match(filteredBody, /<a class="button" href="\/browse\?prefix=photos%2F">Clear filter<\/a>/);
+});
+
+test("reset and clear-filter links are rendered only when they change the request", async () => {
+  const agent = build();
+
+  const plain = await (await call(agent.handler, "/browse?prefix=photos%2F")).text();
+  assert.doesNotMatch(plain, /class="reset"/, "the plain first page has no no-op Reset");
+  assert.doesNotMatch(plain, /First page/, "the plain first page has no no-op First page link");
+
+  const sorted = await (await call(agent.handler, "/browse?prefix=photos%2F&sort=size")).text();
+  assert.match(sorted, /<a class="reset" href="\/browse\?prefix=photos%2F">Reset<\/a>/);
+  assert.doesNotMatch(sorted, /First page/, "sorting alone does not move the listing off its first page");
 });
 
 test("a photo page separates S3 object metadata from image metadata", async () => {
@@ -191,10 +296,19 @@ test("a photo page separates S3 object metadata from image metadata", async () =
   assert.match(body, /1\/250 s/);
   assert.match(body, /51\.507022, -0\.1245/);
   assert.match(body, /Phase 2/);
+  assert.match(body, /Descriptions, tags and favourites arrive in Phase 2\. This page only reads; nothing here writes to S3\./);
   assert.match(body, /Download the original/);
   assert.match(body, /response-content-disposition=attachment/);
   assert.match(body, /Photo 1 of 3 on this page/);
   assert.match(body, /rel="next"/);
+  assert.match(body, /<a href="[^"]+" target="_blank" rel="noopener noreferrer">Open original<\/a>/);
+  assert.match(body, /<details class="panel disclosure">/, "stored object fields are disclosed, not forced on the reader");
+  assert.match(body, /data-photo-nav/);
+  assert.match(body, /class="photo-hint"/);
+  assert.ok(
+    body.indexOf("Image metadata") < body.indexOf("Stored object"),
+    "image metadata comes before the stored-object panel",
+  );
 });
 
 test("absent, truncated, malformed and unsupported image metadata each render differently", async () => {
@@ -371,6 +485,7 @@ test("a denied object renders the photo page with a placeholder, not an error pa
     assert.match(html, /<dt>Size<\/dt><dd>unavailable<\/dd>/, "unread values render unavailable");
     assert.doesNotMatch(html, /class="photo-image"/, "no broken image is rendered");
     assert.doesNotMatch(html, /Download the original/, "no download link that can only fail");
+    assert.doesNotMatch(html, /Open original/, "no original-image link that can only fail");
     assert.doesNotMatch(html, /Position|Photo \d+ of/, "position is not invented");
   } finally {
     console.error = original;

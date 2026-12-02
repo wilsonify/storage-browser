@@ -337,6 +337,7 @@ async function renderBrowse({ env, url, getAdapter }) {
     }),
     folders: page.folders.map((folder) => ({ name: folder.name, href: browseHref({ prefix: folder.prefix }) })),
     tracks,
+    playPrefix: params.prefix,
     emptyMessage: page.filtered
       ? "No MP3 tracks matched this filter in the objects examined."
       : page.folders.length
@@ -518,6 +519,8 @@ export function createHandler({
     }
 
     if (request.method !== "GET" && request.method !== "HEAD") {
+      // The JSON routes answer in their own format; pages keep the HTML error.
+      if (API_PATHS.has(path)) return json({ error: "Use GET." }, 405, { Allow: "GET" });
       return errorPage(
         { status: 405, title: "Method not allowed", message: "This application is read-only; use GET." },
         { Allow: "GET, HEAD" },

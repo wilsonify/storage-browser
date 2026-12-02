@@ -197,6 +197,8 @@ test("a full page only offers another page when a later match exists", async () 
     pageSize: 12,
   });
   assert.equal(exact.tracks.length, 12);
+  assert.equal(exact.examined, 12, "no lookahead was needed when the listing ended");
+  assert.equal(exact.matched, 12);
   assert.equal(exact.hasMore, false, "the twelfth match is the last object, so no next page exists");
   assert.equal(exact.nextCursor, null);
 
@@ -209,6 +211,8 @@ test("a full page only offers another page when a later match exists", async () 
   });
   assert.equal(more.hasMore, true, "a later match keeps the page link");
   assert.equal(more.nextCursor, "mix/12.mp3");
+  assert.equal(more.examined, 13, "the lookahead that found the match is counted as examined");
+  assert.equal(more.matched, 13, "the lookahead match is counted as matched even though this page shows 12");
 
   const unfiltered = await collectTracks({
     listPage: (args) => createMemoryS3({ objects: twelve }).listPage(args),
@@ -447,7 +451,15 @@ test("a filtered notice that fits states the match count without a scan caveat",
     { tracks: [{}], folders: [], examined: 7, nonAudio: 2, scannedPages: 1, scanLimitReached: false, filtered: true },
     { sort: "modified", order: "asc", q: "intro" },
   );
-  assert.match(notice, /Matched 1 of 7 examined objects for “intro”/);
+  assert.match(notice, /Matched 1 of 7 examined objects for “intro”; this page shows 1 track\./);
   assert.ok(!/stopped at that limit/.test(notice));
   assert.match(notice, /Ordered by modification time \(ascending\) within these 1 results only/);
+});
+
+test("a filtered notice counts matches beyond the page", () => {
+  const notice = describeBrowseNotice(
+    { tracks: new Array(12).fill({}), folders: [], examined: 13, matched: 13, nonAudio: 0, scannedPages: 1, scanLimitReached: false, filtered: true },
+    { sort: "name", order: "asc", q: "mp3" },
+  );
+  assert.match(notice, /Matched 13 of 13 examined objects for “mp3”; this page shows 12 tracks\./);
 });

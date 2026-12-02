@@ -21,10 +21,12 @@ passes through the Worker.
   the detail page
 - Continuous play as a progressive enhancement: when a track ends, the next
   track loads — on the detail page by navigating, in the list by playing the next
-  row. Without JavaScript both pages still play and still link onward
+  row. Without JavaScript the detail page still plays and both pages still link
+  onward; the list keeps plain links and never reveals its dead play controls
 - Honest bounded-result labels: sorting applies to the tracks on the page, a
-  request scans at most five listing pages (1,000 objects), never the folder, and
-  a folder list the scan did not finish says so instead of looking complete
+  request scans at most five listing pages — up to 1,000 objects when filtering,
+  fewer when not — never the folder, and a folder list the scan did not finish
+  says so instead of looking complete
 - Non-MP3 objects are counted ("Not shown: 2 objects that are not MP3 audio"),
   never silently dropped
 
@@ -244,8 +246,9 @@ signature matches AWS's own SigV4 signer byte for byte (apart from the documente
 
 Hosting fits the Free plan as implemented: no KV, D1, R2, Durable Objects or
 Queues. A browse page is one listing call (up to five when it must skip other
-objects, or when filtering); a track page is one `HEAD` plus one listing; one
-list play is one `/api/play` request (a retry after a dead URL makes a second).
+objects, or when filtering); a track page is one `HEAD` plus a bounded listing
+scan (up to five pages, for the same reason); one list play is one `/api/play`
+request (a retry after a dead URL makes a second).
 Audio bytes are fetched by the browser directly from S3, so the bytes themselves
 cost no Worker request and none of the Workers CPU budget is spent on streaming.
 
@@ -277,10 +280,10 @@ Phase 2 scaffolding — an audio page needs none of it.
   so and the player offers a notice. Raise the value (up to S3's 604,800
   seconds) if your files are longer than an hour.
 - **List playback is page-scoped and does not survive navigation.** The bar plays
-  the page's tracks in order; at the last one it stops and the track page offers
-  "Continue to the next page". Opening another page reloads the document and
-  playback ends. A URL that dies mid-track is re-minted once and resumes where it
-  stopped; a second failure is shown and the play button retries.
+  the page's tracks in order; at the last one it stops and both the bar and the
+  track page offer "Continue to the next page". Opening another page reloads the
+  document and playback ends. A URL that dies mid-track is re-minted once and
+  resumes where it stopped; a second failure is shown and the play button retries.
 - **List playback needs JavaScript.** The play controls are hidden until the
   script reveals them; every row is still a link to the detail page, which works
   without it.
@@ -292,6 +295,12 @@ Phase 2 scaffolding — an audio page needs none of it.
 - **No CI wiring.** `.github/workflows/quality.yml` still runs `s3-browser` only,
   matching `photo-browser`; `npm run verify` plus `npm run test:e2e` are the gate
   for this app.
-- **Live-bucket playback is unverified.** The streaming path is proven against
-  the mock (including range semantics and the type override), not against a real
-  bucket: no bucket name or credentials were supplied.
+- **Live-bucket playback is verified by hand, not by the suite.** A real object
+  from this deployment's bucket was fetched on 2026-12-02: a non-zero-offset
+  `Range` request answered `206` with the correct `Content-Range`, and the
+  download carried its attachment disposition. The automated e2e still uses the
+  mock, because it needs no AWS credentials.
+- **A filtered page can still lead to a page that turns out empty.** When S3
+  truncates the listing at the boundary, the Worker cannot know whether a later
+  page holds a match without reading it; the link stays, because hiding a page
+  that might hold tracks would be worse than showing an empty one.

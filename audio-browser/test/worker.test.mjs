@@ -114,7 +114,7 @@ test("static assets are served through the ASSETS binding after authentication",
   assert.match(await withoutAssets.text(), /Static assets are not bound/);
 });
 
-test("the root page lists folders and states S3's ordering", async () => {
+test("the root page leads with folders and never claims the folder is empty", async () => {
   const { worker, env, presigner } = build();
   const response = await call(worker, "/browse", { env });
   const html = await response.text();
@@ -122,9 +122,11 @@ test("the root page lists folders and states S3's ordering", async () => {
   assert.equal(response.status, 200);
   assert.match(html, /All tracks/);
   assert.match(html, /href="\/browse\?prefix=albums%2F"/);
-  assert.match(html, /S3 lists objects in ascending key order/);
-  assert.match(html, /This folder has no MP3 tracks\./);
+  assert.match(html, /1 folder\. Open one to see its tracks\./);
   assert.match(html, /id="folders-heading">Folders<\/h2>/);
+  assert.ok(!/S3 lists objects in ascending key order/.test(html), "the default notice is not an S3 lecture");
+  assert.ok(!/This folder has no MP3 tracks/.test(html), "a folder list is not an empty folder");
+  assert.ok(!/class="empty"/.test(html), "no empty-state box when folders are listed");
   assert.equal(presigner.calls.length, 0, "browsing signs no URLs at all");
 });
 
@@ -141,6 +143,7 @@ test("a folder page lists tracks, breadcrumbs and the skipped objects", async ()
   const html = await response.text();
 
   assert.equal(response.status, 200);
+  assert.match(html, /<title>alpha · Audio Browser<\/title>/);
   assert.match(html, /<li aria-current="page">alpha<\/li>/);
   assert.match(html, /<a href="\/browse">All tracks<\/a>/);
   assert.match(html, /class="track" href="\/track\?key=albums%2Falpha%2F01-intro\.mp3&amp;prefix=albums%2Falpha%2F"/);
@@ -150,6 +153,15 @@ test("a folder page lists tracks, breadcrumbs and the skipped objects", async ()
   assert.match(html, /2.0 KB/);
   assert.match(html, /id="tracks-heading">Tracks<\/h2>/);
   assert.match(html, /End of this listing/);
+  assert.equal((html.match(/class="track-play"/g) || []).length, 2, "one play control per track, revealed by JS");
+  assert.match(
+    html,
+    /class="track-play" type="button" hidden aria-pressed="false" aria-label="Play 01-intro" data-play-key="albums\/alpha\/01-intro\.mp3" data-play-prefix="albums\/alpha\/"/,
+  );
+  assert.ok(!/X-Amz-Signature/.test(html), "a browse page stores no signed URL");
+  assert.match(html, /id="now-playing"/);
+  assert.match(html, /id="list-player" controls preload="metadata"/);
+  assert.equal((html.match(/data-play-key=/g) || []).length, 2);
 });
 
 test("pagination links carry a keyset cursor and a way back to page one", async () => {
@@ -168,6 +180,22 @@ test("pagination links carry a keyset cursor and a way back to page one", async 
   const secondHtml = await second.text();
   assert.match(secondHtml, /<a class="first" href="\/browse\?prefix=mix%2F">First page<\/a>/);
   assert.match(secondHtml, /End of this listing/);
+});
+
+test("pager links keep the filter, sort and order across pages", async () => {
+  const objects = [];
+  for (let index = 1; index <= 10; index += 1) {
+    objects.push(audioObject(`mix/${String(index).padStart(2, "0")}.mp3`));
+  }
+  const { worker, env } = build({ objects, env: baseEnv({ PAGE_SIZE: "6" }) });
+
+  const firstHtml = await (await call(worker, "/browse?prefix=mix%2F&q=mp3&sort=size&order=desc", { env })).text();
+  assert.match(firstHtml, /href="\/browse\?prefix=mix%2F&amp;after=mix%2F06\.mp3&amp;q=mp3&amp;sort=size&amp;order=desc"/);
+
+  const secondHtml = await (
+    await call(worker, "/browse?prefix=mix%2F&after=mix%2F06.mp3&q=mp3&sort=size&order=desc", { env })
+  ).text();
+  assert.match(secondHtml, /<a class="first" href="\/browse\?prefix=mix%2F&amp;q=mp3&amp;sort=size&amp;order=desc">First page<\/a>/);
 });
 
 test("a filter reports matches out of what it examined, and offers to clear", async () => {
@@ -189,6 +217,142 @@ test("an in-page sort is labelled as page-scoped", async () => {
   assert.match(html, /Sorted by size \(descending\) — within this page \(2 tracks\) only, not across the folder/);
   const titles = [...html.matchAll(/class="track-title" title="[^"]*">([^<]+)</g)].map((match) => match[1]);
   assert.deepEqual(titles, ["02-theme", "01-intro"], "2 KB sorts after 4 KB in descending order");
+});
+
+test("empty states name the level instead of a generic message", async () => {
+  const folder = build({ objects: [audioObject("empty/notes.txt", { contentType: "text/plain" })] });
+  const folderHtml = await (await call(folder.worker, "/browse?prefix=empty%2F", { env: folder.env })).text();
+  assert.match(folderHtml, /No MP3 tracks in this folder\./);
+  assert.match(folderHtml, /class="empty"/);
+
+  const bucket = build({ objects: [] });
+  const bucketHtml = await (await call(bucket.worker, "/browse", { env: bucket.env })).text();
+  assert.match(bucketHtml, /This bucket is empty\./);
+});
+
+test("/api/play mints one fresh URL and never touches storage", async () => {
+  const clock = () => Date.UTC(2026, 11, 2, 15, 0, 0);
+  const presigner = createFakePresigner();
+  const { worker, env, memory } = build({ env: baseEnv({ PRESIGN_TTL_SECONDS: "120" }), presigner, now: clock });
+
+  const response = await call(worker, "/api/play?key=albums%2Falpha%2F01-intro.mp3&prefix=albums%2Falpha%2F", { env });
+  const body = await response.json();
+
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("content-type"), "application/json; charset=utf-8");
+  assert.equal(response.headers.get("cache-control"), "no-store");
+  assert.equal(response.headers.get("referrer-policy"), "no-referrer");
+  assert.match(body.url, /^https:\/\/audio-browser-test\.s3\.us-east-1\.amazonaws\.com\/albums\/alpha\/01-intro\.mp3\?X-Amz-Signature=fake-1&response-content-type=audio%2Fmpeg$/);
+  assert.equal(body.expiresAt, "2026-12-02T15:02:00.000Z", "the expiry follows the minted TTL and the handler clock");
+  assert.deepEqual(presigner.calls, [{ key: "albums/alpha/01-intro.mp3", expiresIn: 120, responseContentType: "audio/mpeg" }]);
+  assert.equal(memory.calls.length, 0, "signing a URL is not a storage call");
+});
+
+test("/api/play rejects every malformed or out-of-context key with a JSON 400", async () => {
+  const overlong = "a".repeat(1022) + ".mp3";
+  const cases = [
+    ["/api/play?prefix=albums%2Falpha%2F", /A track key is required/],
+    ["/api/play?key=albums%2Falpha%2F01-intro.mp3", /A folder prefix is required/],
+    ["/api/play?key=..%2F..%2Fetc%2Fpasswd&prefix=", /not a valid object key/],
+    ["/api/play?key=albums%2F%2F01.mp3&prefix=albums%2F", /not a valid object key/],
+    ["/api/play?key=%2Falbums%2Falpha%2F01-intro.mp3&prefix=albums%2Falpha%2F", /not a valid object key/],
+    ["/api/play?key=albums%2Falpha%2F%00.mp3&prefix=albums%2Falpha%2F", /not a valid object key/],
+    ["/api/play?key=albums%2Falpha%2F%0A01.mp3&prefix=albums%2Falpha%2F", /not a valid object key/],
+    ["/api/play?key=albums%2Falpha%2Fnotes.txt&prefix=albums%2Falpha%2F", /Only MP3 tracks/],
+    ["/api/play?key=albums%2F%E0%A4%A.mp3&prefix=albums%2F", /not a valid object key/],
+    ["/api/play?key=albums%2Falpha%2F01-intro.mp3&prefix=%E0%A4%A", /not a valid object key/],
+    ["/api/play?key=albums%2Fbeta%2F01-one.mp3&prefix=albums%2Falpha%2F", /not inside the requested folder/],
+    ["/api/play?key=albums%2Falpha%2F01-intro.mp3&prefix=albums%2F", /not inside the requested folder/],
+    ["/api/play?key=top.mp3&prefix=albums%2F", /not inside the requested folder/],
+    ["/api/play?key=albums%2Falpha%2F01-intro.mp3&prefix=..%2F", /not a valid object key/],
+    [`/api/play?key=${encodeURIComponent(overlong)}&prefix=`, /too long/],
+  ];
+
+  for (const [path, pattern] of cases) {
+    const presigner = createFakePresigner();
+    const { worker, env, memory } = build({ presigner });
+    const response = await call(worker, path, { env });
+    assert.equal(response.status, 400, `${path} must be a 400`);
+    assert.equal(response.headers.get("content-type"), "application/json; charset=utf-8");
+    assert.match((await response.json()).error, pattern, path);
+    assert.equal(presigner.calls.length, 0, `${path} must not sign`);
+    assert.equal(memory.calls.length, 0, `${path} must not reach storage`);
+  }
+});
+
+test("/api/play accepts root keys, a prefix without a trailing slash, and the 1,024-byte limit", async () => {
+  const atLimit = "a".repeat(1020) + ".mp3";
+  const cases = [
+    ["/api/play?key=top.mp3&prefix=", "top.mp3"],
+    ["/api/play?key=albums%2Falpha%2F01-intro.mp3&prefix=albums%2Falpha", "albums/alpha/01-intro.mp3"],
+    [`/api/play?key=${encodeURIComponent(atLimit)}&prefix=`, atLimit],
+  ];
+
+  for (const [path, expectedKey] of cases) {
+    const presigner = createFakePresigner();
+    const { worker, env } = build({ presigner });
+    const response = await call(worker, path, { env });
+    assert.equal(response.status, 200, path);
+    assert.equal(presigner.calls[0].key, expectedKey);
+  }
+});
+
+test("/api/play requires authentication and GET", async () => {
+  const { worker, env, memory } = build({ authenticate: async () => ({ ok: false, status: 401 }) });
+  const path = "/api/play?key=albums%2Falpha%2F01-intro.mp3&prefix=albums%2Falpha%2F";
+  const unauthenticated = await call(worker, path, { env });
+  assert.equal(unauthenticated.status, 401);
+  assert.equal(memory.calls.length, 0);
+
+  const authenticated = build();
+  const head = await call(authenticated.worker, path, { env: authenticated.env, method: "HEAD" });
+  assert.equal(head.status, 405);
+  assert.equal(head.headers.get("allow"), "GET");
+});
+
+test("a page boundary offers the next page with the filter and sort preserved", async () => {
+  const objects = [];
+  for (let index = 1; index <= 15; index += 1) {
+    objects.push(audioObject(`mix/${String(index).padStart(2, "0")}.mp3`));
+  }
+  const { worker, env } = build({ objects, env: baseEnv({ PAGE_SIZE: "12" }) });
+  const html = await (
+    await call(worker, "/track?key=mix%2F12.mp3&prefix=mix%2F&q=mp3&sort=size&order=desc", { env })
+  ).text();
+
+  assert.match(html, /Track 12 of 12 on this page/);
+  assert.ok(!/data-next=/.test(html), "auto-advance must not jump to a browse page");
+  assert.match(html, /<a rel="next" href="\/browse\?prefix=mix%2F&amp;after=mix%2F12\.mp3&amp;q=mp3&amp;sort=size&amp;order=desc">Continue to the next page<\/a>/);
+
+  const middle = await (await call(worker, "/track?key=mix%2F05.mp3&prefix=mix%2F", { env })).text();
+  assert.ok(!/Continue to the next page/.test(middle), "a page with a next track does not need a boundary link");
+
+  const browseHtml = await (await call(worker, "/browse?prefix=mix%2F&q=mp3&sort=size&order=desc", { env })).text();
+  assert.match(
+    browseHtml,
+    /id="now-playing-continue" href="\/browse\?prefix=mix%2F&amp;after=mix%2F12\.mp3&amp;q=mp3&amp;sort=size&amp;order=desc" hidden/,
+    "the list player can continue past the page",
+  );
+
+  const lastPage = await (await call(worker, "/browse?prefix=albums%2Falpha%2F", { env })).text();
+  assert.ok(!/now-playing-continue/.test(lastPage), "a folder with one page has nothing to continue to");
+});
+
+test("a filter whose last match fills the page does not promise an empty next page", async () => {
+  const objects = [];
+  for (let index = 1; index <= 30; index += 1) {
+    objects.push(audioObject(`bulk/${String(index).padStart(2, "0")}.mp3`));
+  }
+  const { worker, env } = build({ objects, env: baseEnv({ PAGE_SIZE: "12" }) });
+
+  const browseHtml = await (await call(worker, "/browse?prefix=bulk%2F&q=1", { env })).text();
+  assert.match(browseHtml, /End of this listing/);
+  assert.ok(!/<a class="next"/.test(browseHtml), "no next page is offered when no later match exists");
+
+  const trackHtml = await (await call(worker, "/track?key=bulk%2F21.mp3&prefix=bulk%2F&q=1", { env })).text();
+  assert.match(trackHtml, /Track 12 of 12 on this page/);
+  assert.ok(!/Continue to the next page/.test(trackHtml), "the boundary link must not lead to an empty page");
+  assert.match(trackHtml, /No next track on this page/);
 });
 
 test("an invalid cursor is a 400 before any storage call", async () => {
@@ -293,7 +457,8 @@ test("a track page mints one stream URL and one download URL", async () => {
   const html = await response.text();
 
   assert.equal(response.status, 200);
-  assert.match(html, /<audio class="player" controls preload="metadata" src="https:\/\/audio-browser-test\.s3\.us-east-1\.amazonaws\.com\/albums\/alpha\/01-intro\.mp3\?X-Amz-Signature=fake-1&amp;response-content-type=audio%2Fmpeg"/);
+  assert.match(html, /<title>01-intro · Audio Browser<\/title>/);
+  assert.match(html, /<audio class="player" controls preload="metadata" aria-label="Player for 01-intro" src="https:\/\/audio-browser-test\.s3\.us-east-1\.amazonaws\.com\/albums\/alpha\/01-intro\.mp3\?X-Amz-Signature=fake-1&amp;response-content-type=audio%2Fmpeg"/);
   assert.match(html, /Download the track<\/a>/);
   assert.match(html, /response-content-disposition/);
   assert.match(html, /Track 1 of 2 on this page/);
@@ -317,7 +482,7 @@ test("the last track of a page has no next link and no auto-advance target", asy
   assert.match(html, /Track 2 of 2 on this page/);
   assert.match(html, /<a rel="prev" href="\/track\?key=albums%2Falpha%2F01-intro\.mp3/);
   assert.match(html, /No next track on this page/);
-  assert.match(html, /<audio class="player" controls preload="metadata" src="[^"]+" data-auto-advance>/);
+  assert.match(html, /<audio class="player" controls preload="metadata" aria-label="Player for 02-theme" src="[^"]+" data-auto-advance>/);
   assert.ok(!/data-next=/.test(html));
 });
 
@@ -432,8 +597,8 @@ test("a middle track links to both neighbours and auto-advances forward", async 
   assert.match(html, /<a rel="prev" href="\/track\?key=mix%2F02\.mp3&amp;prefix=mix%2F">Previous track<\/a>/);
   assert.match(html, /<a rel="next" href="\/track\?key=mix%2F04\.mp3&amp;prefix=mix%2F">Next track<\/a>/);
   assert.match(html, /data-next="\/track\?key=mix%2F04\.mp3&amp;prefix=mix%2F"/);
-  assert.match(html, /<audio class="player" controls preload="metadata" src="/);
-  assert.match(html, /<a class="button" href="[^"]*response-content-disposition[^"]*" rel="nofollow">Download the track<\/a>/);
+  assert.match(html, /<audio class="player" controls preload="metadata" aria-label="Player for 03" src="/);
+  assert.match(html, /<a class="button" href="[^"]*response-content-disposition[^"]*" rel="nofollow" aria-label="Download 03\.mp3">Download the track<\/a>/);
   assert.match(html, /<li aria-current="page">mix<\/li>/);
 });
 

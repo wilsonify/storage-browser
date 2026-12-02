@@ -185,6 +185,39 @@ test("a page fills across listing pages, and the cursor resumes exactly after th
   assert.equal(third.hasMore, false);
 });
 
+test("a full page only offers another page when a later match exists", async () => {
+  const twelve = [];
+  for (let index = 1; index <= 12; index += 1) {
+    twelve.push(audioObject(`mix/${String(index).padStart(2, "0")}.mp3`));
+  }
+  const exact = await collectTracks({
+    listPage: (args) => createMemoryS3({ objects: twelve }).listPage(args),
+    prefix: "mix/",
+    q: "mp3",
+    pageSize: 12,
+  });
+  assert.equal(exact.tracks.length, 12);
+  assert.equal(exact.hasMore, false, "the twelfth match is the last object, so no next page exists");
+  assert.equal(exact.nextCursor, null);
+
+  const thirteen = [...twelve, audioObject("mix/13.mp3")];
+  const more = await collectTracks({
+    listPage: (args) => createMemoryS3({ objects: thirteen }).listPage(args),
+    prefix: "mix/",
+    q: "mp3",
+    pageSize: 12,
+  });
+  assert.equal(more.hasMore, true, "a later match keeps the page link");
+  assert.equal(more.nextCursor, "mix/12.mp3");
+
+  const unfiltered = await collectTracks({
+    listPage: (args) => createMemoryS3({ objects: twelve }).listPage(args),
+    prefix: "mix/",
+    pageSize: 12,
+  });
+  assert.equal(unfiltered.hasMore, false, "an unfiltered page ending with the listing is final too");
+});
+
 test("a folder full of other files still yields tracks, and says how many pages it took", async () => {
   const objects = [];
   for (let index = 1; index <= 8; index += 1) {
@@ -277,7 +310,7 @@ test("sort labels name the field and direction", () => {
   assert.equal(describeSortLabel("modified", "asc"), "modification time (ascending)");
 });
 
-test("the unfiltered notice states S3 order, the page scope and skipped objects", () => {
+test("the unfiltered notice leads with counts and the page-scoped caveats", () => {
   const notice = describeBrowseNotice(
     {
       tracks: [{}, {}],
@@ -292,10 +325,17 @@ test("the unfiltered notice states S3 order, the page scope and skipped objects"
     { sort: "size", order: "desc", q: "" },
   );
 
-  assert.match(notice, /ascending key order; this page shows 2 tracks/);
+  assert.match(notice, /^2 tracks, 1 folder\./);
+  assert.ok(!/ascending key order/.test(notice), "the default order needs no S3 lecture");
   assert.match(notice, /took 2 listing pages/);
   assert.match(notice, /Not shown: 2 objects that are not MP3 audio/);
   assert.match(notice, /Sorted by size \(descending\) — within this page \(2 tracks\) only, not across the folder/);
+
+  const plural = describeBrowseNotice(
+    { tracks: [{}], folders: [{}, {}], examined: 3, nonAudio: 0, scannedPages: 1, scanLimitReached: false, filtered: false },
+    { sort: "name", order: "asc", q: "" },
+  );
+  assert.match(plural, /^1 track, 2 folders\./);
 });
 
 test("an empty unfiltered page says so instead of implying a scan", () => {
@@ -304,10 +344,19 @@ test("an empty unfiltered page says so instead of implying a scan", () => {
     { sort: "name", order: "asc", q: "" },
   );
 
-  assert.match(notice, /this page shows 0 tracks/);
-  assert.match(notice, /This folder has no MP3 files at this position\./);
+  assert.match(notice, /^0 tracks\.$/);
   assert.ok(!/Sorted by/.test(notice), "the default order is S3's order, so no sort claim is needed");
   assert.ok(!/Not shown/.test(notice));
+  assert.ok(!/This folder has no MP3 files/.test(notice), "the empty state owns that message");
+});
+
+test("a folder level with no tracks but subfolders points at the folders", () => {
+  const notice = describeBrowseNotice(
+    { tracks: [], folders: [{}, {}, {}], examined: 4, nonAudio: 1, scannedPages: 1, scanLimitReached: false, filtered: false },
+    { sort: "name", order: "asc", q: "" },
+  );
+  assert.match(notice, /^3 folders\. Open one to see its tracks\./);
+  assert.match(notice, /Not shown: 1 object that is not MP3 audio/);
 });
 
 test("a scan-limited page admits possible omissions", () => {

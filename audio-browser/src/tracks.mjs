@@ -156,6 +156,7 @@ export async function collectTracks({ listPage, prefix, cursor, q, pageSize, bud
     // this level was seen. Until then the folder list may be missing entries.
     foldersComplete: false,
     examined: 0,
+    matched: 0,
     nonAudio: 0,
     scannedPages: 0,
     hasMore: false,
@@ -193,6 +194,7 @@ export async function collectTracks({ listPage, prefix, cursor, q, pageSize, bud
         continue;
       }
       if (!matchesFilter(file, q)) continue;
+      page.matched += 1;
       page.tracks.push(file);
       if (page.tracks.length >= pageSize) {
         // The cursor is the last accepted key, so the next page resumes exactly
@@ -205,10 +207,22 @@ export async function collectTracks({ listPage, prefix, cursor, q, pageSize, bud
         // on the page boundary would offer a next page that is empty. A
         // truncated listing may still hold a match we have not read, so it stays
         // a maybe; an untruncated one can answer exactly from what it already
-        // returned.
-        const laterMatch = listing.files
-          .slice(fileIndex + 1)
-          .some((candidate) => isTrackName(candidate.name) && matchesFilter(candidate, q));
+        // returned. Every name this lookahead reads is counted as examined, so
+        // the notice never understates what the request looked at.
+        let laterMatch = false;
+        for (let laterIndex = fileIndex + 1; laterIndex < listing.files.length; laterIndex += 1) {
+          const candidate = listing.files[laterIndex];
+          page.examined += 1;
+          if (!isTrackName(candidate.name)) {
+            page.nonAudio += 1;
+            continue;
+          }
+          if (matchesFilter(candidate, q)) {
+            page.matched += 1;
+            laterMatch = true;
+            break;
+          }
+        }
         page.hasMore = listing.isTruncated || laterMatch;
         if (!page.hasMore) page.nextCursor = null;
         break;
@@ -289,8 +303,12 @@ export function describeBrowseNotice(page, { sort, order, q } = {}) {
   const scanBound = MAX_SCANNED_OBJECTS.toLocaleString("en-US");
 
   if (page.filtered) {
+    // `matched` counts every accepted match, including the lookahead object that
+    // proved a next page exists; it can exceed what this page shows. Old or
+    // hand-built page objects may omit it, in which case the page is all there is.
+    const matched = page.matched ?? shown;
     const parts = [
-      `Matched ${shown} of ${page.examined.toLocaleString("en-US")} examined object${page.examined === 1 ? "" : "s"} for “${q}”.`,
+      `Matched ${matched} of ${page.examined.toLocaleString("en-US")} examined object${page.examined === 1 ? "" : "s"} for “${q}”; this page shows ${track(shown)}.`,
       `The scan examines at most ${scanBound} objects from this position, never the whole folder, and subfolders are skipped while a filter is active.`,
     ];
     if (page.scannedPages > 1) {

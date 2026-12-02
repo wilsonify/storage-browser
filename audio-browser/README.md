@@ -15,9 +15,13 @@ passes through the Worker.
 - Track list with file name, size and modification date
 - Per-track page: native `<audio>` player, previous/next links, download link and
   the S3 object facts in a collapsed disclosure
+- Play from the list without leaving the page: each row has a play control fed by
+  `GET /api/play`, which mints one signed URL per play (so a tab left open past
+  the TTL still works) and returns it with `no-store`. The title still links to
+  the detail page
 - Continuous play as a progressive enhancement: when a track ends, the next
-  track's page loads. Without JavaScript the same page still plays and still
-  links to the next track
+  track loads — on the detail page by navigating, in the list by playing the next
+  row. Without JavaScript both pages still play and still link onward
 - Honest bounded-result labels: sorting applies to the tracks on the page, a
   request scans at most five listing pages (1,000 objects), never the folder, and
   a folder list the scan did not finish says so instead of looking complete
@@ -81,6 +85,12 @@ request fail with a validation error).
 | `ACCESS_TEAM_DOMAIN` | Your Access team domain. Empty fails closed with 503. |
 | `ACCESS_AUD` | The Access application's AUD tag. Empty fails closed with 503. |
 
+`/api/play` needs no var of its own. It requires `key` and `prefix`, accepts only
+an MP3 that is a direct child of that prefix (the folder the list came from), and
+returns `{ "url": ..., "expiresAt": ... }`. It signs with the same credentials
+and TTL as the track page and makes no S3 call. Every other value, including a
+malformed or out-of-folder key, is a JSON `400` before anything is signed.
+
 Secrets (never commit these):
 
 ```bash
@@ -123,7 +133,13 @@ Then, in the Cloudflare dashboard:
 Until both values are set, every page returns `503` — that is the intended
 fail-closed behaviour, not a bug. The `workers.dev` hostname needs its **own**
 Access application: an AUD is bound to one application, so a sibling project's
-AUD cannot be reused here.
+AUD cannot be reused here, and it cannot be read out of the login redirect — copy
+it from the application's **Additional settings**.
+
+Access protects the whole hostname once enabled, so `/api/health` is behind the
+login too. The Worker still answers it without touching storage; it is simply not
+reachable by an anonymous caller. Add an Access **Bypass** policy for that path
+if an external uptime check needs it.
 
 Verify what will be uploaded before deploying:
 
@@ -201,10 +217,14 @@ Worker bundle in workerd, with no AWS account, credentials or network:
    (200, `attachment` disposition). The object is stored as
    `application/octet-stream`, so the `audio/mpeg` assertion proves the signed
    type override works.
-5. A second phase runs the **production** entry (`src/worker.mjs`) against the
+5. It fetches `/api/play` for a listed track, asserts the returned URL is
+   presigned and that minting it made no S3 request, then ranges that URL at a
+   non-zero offset. Malformed keys (missing, traversal, leading slash, NUL,
+   non-MP3, outside the folder) must be JSON `400`s that never reach storage.
+6. A second phase runs the **production** entry (`src/worker.mjs`) against the
    same mock with Access configured and no token: `/api/health` answers 200,
-   `/browse` and `/styles.css` are `401` with `WWW-Authenticate: Bearer`, and the
-   mock sees no listing request.
+   `/browse`, `/styles.css` and `/api/play` are `401` with
+   `WWW-Authenticate: Bearer`, and the mock sees no listing request.
 
 Substitutions, stated plainly: S3 is the mock, and the authenticated phase uses
 `src/dev-entry.mjs`, which wraps the same `createHandler` as production — real
@@ -224,9 +244,10 @@ signature matches AWS's own SigV4 signer byte for byte (apart from the documente
 
 Hosting fits the Free plan as implemented: no KV, D1, R2, Durable Objects or
 Queues. A browse page is one listing call (up to five when it must skip other
-objects, or when filtering); a track page is one `HEAD` plus one listing. Audio
-bytes are fetched by the browser directly from S3, so playback costs no Worker
-requests at all and none of the Workers CPU budget is spent on streaming.
+objects, or when filtering); a track page is one `HEAD` plus one listing; one
+list play is one `/api/play` request (a retry after a dead URL makes a second).
+Audio bytes are fetched by the browser directly from S3, so the bytes themselves
+cost no Worker request and none of the Workers CPU budget is spent on streaming.
 
 ## Reused from its siblings
 
@@ -252,8 +273,17 @@ Phase 2 scaffolding — an audio page needs none of it.
   pages, which is fewer objects when `PAGE_SIZE` is small. The notice states the
   real page/object count instead of a number the request did not use.
 - **A very long track can outlive its signed URL.** Seeking after
-  `PRESIGN_TTL_SECONDS` fails until the page is reloaded. Raise the value (up to
-  S3's 604,800 seconds) if your files are longer than an hour.
+  `PRESIGN_TTL_SECONDS` fails until the page is reloaded. The detail page says
+  so and the player offers a notice. Raise the value (up to S3's 604,800
+  seconds) if your files are longer than an hour.
+- **List playback is page-scoped and does not survive navigation.** The bar plays
+  the page's tracks in order; at the last one it stops and the track page offers
+  "Continue to the next page". Opening another page reloads the document and
+  playback ends. A URL that dies mid-track is re-minted once and resumes where it
+  stopped; a second failure is shown and the play button retries.
+- **List playback needs JavaScript.** The play controls are hidden until the
+  script reveals them; every row is still a link to the detail page, which works
+  without it.
 - **No duration until the browser loads the file.** The page does not read ID3
   frames or estimate duration from bitrate; `<audio>` reports it itself.
 - **No search across folders.** There is no index, by design.

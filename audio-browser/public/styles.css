@@ -346,6 +346,11 @@ select {
   color: #f7f8f2;
 }
 
+.track-play-glyph {
+  font-size: 0.62rem;
+  letter-spacing: -0.06em;
+}
+
 .track-text {
   display: flex;
   flex-direction: column;

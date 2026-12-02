@@ -3,9 +3,10 @@
 // Request flow:
 //   1. GET /api/health        -> public, `{ok:true}`, no storage access
 //   2. every other path       -> Cloudflare Access JWT verified first
-//   3. /styles.css, /player.js-> delegated to static assets
-//   4. / , /browse , /track   -> one page render
-//   5. anything else          -> 404
+//   3. /styles.css, /player.js, /player-state.mjs -> delegated to static assets
+//   4. /api/play              -> one signed playback URL, no storage call
+//   5. / , /browse , /track   -> one page render
+//   6. anything else          -> 404
 //
 // The Worker never streams audio. A track page mints one short-lived presigned
 // URL per play (and one per download) and the browser fetches ranges from S3
@@ -20,6 +21,7 @@ import {
   MAX_SUBREQUESTS_PER_INVOCATION,
   getDefaultBucket,
   getEndpoint,
+  sanitizePrefix,
   validateObjectKey,
 } from "./s3.mjs";
 import { createPresigner } from "./presign/index.mjs";
@@ -48,8 +50,10 @@ import {
 } from "./html.mjs";
 
 const MAX_DIAGNOSTIC_NAME = 80;
-const STATIC_ASSETS = new Set(["/styles.css", "/player.js"]);
+const MAX_KEY_BYTES = 1024;
+const STATIC_ASSETS = new Set(["/styles.css", "/player.js", "/player-state.mjs"]);
 const PAGE_PATHS = new Set(["/", "/browse", "/track"]);
+const API_PATHS = new Set(["/api/play"]);
 
 export class DevelopmentAuthError extends Error {
   constructor() {
@@ -81,11 +85,68 @@ function unauthorizedPage(spec, extraHeaders = {}) {
   return htmlResponse(html, status, extraHeaders);
 }
 
-function json(data, status = 200) {
+function json(data, status = 200, extraHeaders = {}) {
   return new Response(JSON.stringify(data), {
     status,
-    headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" },
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+      ...extraHeaders,
+    },
   });
+}
+
+/** A request for a playback URL that can be rejected without touching storage. */
+class InvalidPlayRequestError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "InvalidPlayRequestError";
+  }
+}
+
+/**
+ * Playback URLs are minted on demand rather than embedded in the list.
+ *
+ * The request must name the folder it came from, and the key must be a direct
+ * child of that folder: a visitor cannot use this route to sign an arbitrary
+ * key elsewhere in the bucket by guessing one. Keys are held to the same
+ * validation as the track page, plus S3's 1,024-byte limit and a control-character
+ * check so a malformed key is a clean 400 instead of a signed URL.
+ */
+function parsePlayParams(searchParams) {
+  if (!searchParams.has("key")) throw new InvalidPlayRequestError("A track key is required.");
+  if (!searchParams.has("prefix")) throw new InvalidPlayRequestError("A folder prefix is required.");
+
+  const rawKey = searchParams.get("key") ?? "";
+  const rawPrefix = searchParams.get("prefix") ?? "";
+  if (rawKey.startsWith("/")) throw new InvalidPlayRequestError("The track key is not a valid object key.");
+  // U+FFFD appears when a malformed percent escape is decoded; signing the
+  // replacement character would mint a URL for a key the caller never named.
+  if (/[\u0000-\u001f\u007f\ufffd]/.test(rawKey) || /[\u0000-\u001f\u007f\ufffd]/.test(rawPrefix)) {
+    throw new InvalidPlayRequestError("The track key is not a valid object key.");
+  }
+
+  let key;
+  let prefix;
+  try {
+    key = validateObjectKey(rawKey);
+    prefix = sanitizePrefix(rawPrefix);
+  } catch {
+    throw new InvalidPlayRequestError("The track key is not a valid object key.");
+  }
+
+  if (new TextEncoder().encode(key).length > MAX_KEY_BYTES) {
+    throw new InvalidPlayRequestError("The track key is too long.");
+  }
+  if (!isTrackName(key)) throw new InvalidPlayRequestError("Only MP3 tracks can be played.");
+
+  const parent = key.includes("/") ? key.slice(0, key.lastIndexOf("/") + 1) : "";
+  const folder = prefix && !prefix.endsWith("/") ? `${prefix}/` : prefix;
+  if (parent !== folder) {
+    throw new InvalidPlayRequestError("That track is not inside the requested folder.");
+  }
+
+  return { key };
 }
 
 /**
@@ -99,6 +160,18 @@ function logFailure(error) {
   const status = error?.$metadata?.httpStatusCode;
   if (Number.isInteger(status)) details.httpStatusCode = status;
   console.error("audio-browser request failed:", JSON.stringify(details));
+}
+
+async function renderPlayUrl({ env, url, getPresigner, now }) {
+  const { key } = parsePlayParams(url.searchParams);
+  const ttl = parsePresignTtl(env.PRESIGN_TTL_SECONDS);
+  const signedUrl = await getPresigner().presignGet(key, { expiresIn: ttl, responseContentType: "audio/mpeg" });
+
+  return json(
+    { url: signedUrl, expiresAt: new Date(now() + ttl * 1000).toISOString() },
+    200,
+    { "Referrer-Policy": "no-referrer", "X-Content-Type-Options": "nosniff" },
+  );
 }
 
 function errorResponse(error) {
@@ -231,6 +304,10 @@ async function renderBrowse({ env, url, getAdapter }) {
   const tracks = sortTracks(page.tracks, params.sort, params.order).map((file) => ({
     title: displayTitle(file.name),
     name: file.name,
+    key: file.key,
+    // The list player asks /api/play for a URL per play; the folder it must
+    // match is the one being browsed, so the key cannot be signed out of context.
+    playPrefix: params.prefix,
     href: trackHref(file.key, params),
     sizeLabel: formatBytes(file.size),
     dateLabel: formatShortDate(file.modified),
@@ -262,7 +339,11 @@ async function renderBrowse({ env, url, getAdapter }) {
     tracks,
     emptyMessage: page.filtered
       ? "No MP3 tracks matched this filter in the objects examined."
-      : "This folder has no MP3 tracks.",
+      : page.folders.length
+        ? null
+        : params.prefix
+          ? "No MP3 tracks in this folder."
+          : "This bucket is empty.",
     nextHref:
       page.hasMore && page.nextCursor
         ? browseHref({
@@ -326,6 +407,7 @@ async function renderTrack({ env, url, getAdapter, getPresigner, now }) {
   const name = key.split("/").pop() || key;
   let siblings = [];
   let index = -1;
+  let listing = null;
   if (!head.inaccessible) {
     const page = await collectTracks({
       listPage: (args) => adapter.listPage(args),
@@ -337,6 +419,7 @@ async function renderTrack({ env, url, getAdapter, getPresigner, now }) {
     });
     siblings = sortTracks(page.tracks, params.sort, params.order);
     index = siblings.findIndex((file) => file.key === key);
+    listing = page;
   }
 
   const playable = isTrackName(name);
@@ -395,6 +478,18 @@ async function renderTrack({ env, url, getAdapter, getPresigner, now }) {
     downloadUrl,
     prevHref: index > 0 ? trackHref(siblings[index - 1].key, params) : null,
     nextHref: index >= 0 && index < siblings.length - 1 ? trackHref(siblings[index + 1].key, params) : null,
+    // Playback should not dead-end just because this is the last track of the
+    // page: point at the next page, keeping the folder, filter, sort and order.
+    continueHref:
+      index >= 0 && index === siblings.length - 1 && listing?.hasMore && listing.nextCursor
+        ? browseHref({
+            prefix: params.prefix,
+            cursor: listing.nextCursor,
+            q: params.q,
+            sort: params.sort,
+            order: params.order,
+          })
+        : null,
     objectRows,
     unavailable: Boolean(head.inaccessible),
   });
@@ -414,7 +509,7 @@ export function createHandler({
 
     if (path === "/api/health") return json({ ok: true });
 
-    if (!PAGE_PATHS.has(path) && !STATIC_ASSETS.has(path)) {
+    if (!PAGE_PATHS.has(path) && !STATIC_ASSETS.has(path) && !API_PATHS.has(path)) {
       return errorPage({
         status: 404,
         title: "Not found",
@@ -439,6 +534,16 @@ export function createHandler({
 
     const getAdapter = () => createAdapter(env);
     const getPresigner = () => presignerFactory(env);
+
+    if (path === "/api/play") {
+      if (request.method !== "GET") return json({ error: "Use GET." }, 405, { Allow: "GET" });
+      try {
+        return await renderPlayUrl({ env, url, getPresigner, now });
+      } catch (error) {
+        if (error instanceof InvalidPlayRequestError) return json({ error: error.message }, 400, { "Referrer-Policy": "no-referrer" });
+        throw error;
+      }
+    }
 
     if (path === "/track") {
       const rendered = await renderTrack({ env, url, getAdapter, getPresigner, now });

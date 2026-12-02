@@ -139,7 +139,7 @@ function trackRow(track) {
   // JavaScript keeps the plain link to the track page and never sees a dead
   // control. The signed URL is fetched per play from /api/play, not put here.
   return `<li class="track-row">
-<button class="track-play" type="button" hidden aria-pressed="false" aria-label="Play ${escapeHtml(track.title)}" data-play-key="${escapeHtml(track.key)}" data-play-prefix="${escapeHtml(track.playPrefix)}" data-play-title="${escapeHtml(track.title)}"><span aria-hidden="true">▶</span></button>
+<button class="track-play" type="button" hidden aria-pressed="false" aria-label="Play ${escapeHtml(track.title)}" data-play-key="${escapeHtml(track.key)}"><span class="track-play-glyph" aria-hidden="true">▶</span></button>
 <a class="track" href="${escapeHtml(track.href)}">
 <span class="track-text">
 <span class="track-title" title="${escapeHtml(track.name)}">${escapeHtml(track.title)}</span>
@@ -180,9 +180,9 @@ function nowPlayingBar(model) {
     ? `<a class="now-playing-continue" id="now-playing-continue" href="${escapeHtml(model.nextHref)}" hidden>Continue to the next page</a>`
     : "";
 
-  return `<section class="now-playing" id="now-playing" aria-label="Now playing" hidden>
+  return `<section class="now-playing" id="now-playing" aria-label="Now playing" data-play-prefix="${escapeHtml(model.playPrefix)}" hidden>
 <div class="now-playing-head">
-<p class="now-playing-title" id="now-playing-title"></p>
+<p class="now-playing-title" id="now-playing-title" role="status" aria-live="polite" aria-atomic="true"></p>
 <p class="now-playing-error" id="now-playing-error" role="status" hidden></p>
 </div>
 <audio class="now-playing-audio" id="list-player" controls preload="metadata" aria-label="Track player"></audio>

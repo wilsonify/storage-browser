@@ -156,7 +156,7 @@ test("a folder page lists tracks, breadcrumbs and the skipped objects", async ()
   assert.equal((html.match(/class="track-play"/g) || []).length, 2, "one play control per track, revealed by JS");
   assert.match(
     html,
-    /class="track-play" type="button" hidden aria-pressed="false" aria-label="Play 01-intro" data-play-key="albums\/alpha\/01-intro\.mp3" data-play-prefix="albums\/alpha\/"/,
+    /class="track-play" type="button" hidden aria-pressed="false" aria-label="Play 01-intro" data-play-key="albums\/alpha\/01-intro\.mp3"><span class="track-play-glyph" aria-hidden="true">▶<\/span>/,
   );
   assert.ok(!/X-Amz-Signature/.test(html), "a browse page stores no signed URL");
   assert.match(html, /id="now-playing"/);
@@ -308,6 +308,12 @@ test("/api/play requires authentication and GET", async () => {
   const head = await call(authenticated.worker, path, { env: authenticated.env, method: "HEAD" });
   assert.equal(head.status, 405);
   assert.equal(head.headers.get("allow"), "GET");
+
+  const post = await call(authenticated.worker, path, { env: authenticated.env, method: "POST" });
+  assert.equal(post.status, 405);
+  assert.equal(post.headers.get("allow"), "GET");
+  assert.equal(post.headers.get("content-type"), "application/json; charset=utf-8");
+  assert.match((await post.json()).error, /Use GET/);
 });
 
 test("a page boundary offers the next page with the filter and sort preserved", async () => {
@@ -333,6 +339,9 @@ test("a page boundary offers the next page with the filter and sort preserved", 
     /id="now-playing-continue" href="\/browse\?prefix=mix%2F&amp;after=mix%2F12\.mp3&amp;q=mp3&amp;sort=size&amp;order=desc" hidden/,
     "the list player can continue past the page",
   );
+  assert.match(browseHtml, /data-play-prefix="mix\/"/, "the folder is stated once for the whole list");
+  const trackList = browseHtml.match(/<ul class="tracks">[\s\S]*?<\/ul>/)?.[0] ?? "";
+  assert.ok(trackList.length > 0 && !/data-play-prefix/.test(trackList), "rows do not repeat the prefix");
 
   const lastPage = await (await call(worker, "/browse?prefix=albums%2Falpha%2F", { env })).text();
   assert.ok(!/now-playing-continue/.test(lastPage), "a folder with one page has nothing to continue to");

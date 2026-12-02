@@ -185,7 +185,8 @@ export async function collectTracks({ listPage, prefix, cursor, q, pageSize, bud
     }
 
     let filled = false;
-    for (const file of listing.files) {
+    for (let fileIndex = 0; fileIndex < listing.files.length; fileIndex += 1) {
+      const file = listing.files[fileIndex];
       page.examined += 1;
       if (!isTrackName(file.name)) {
         page.nonAudio += 1;
@@ -198,14 +199,23 @@ export async function collectTracks({ listPage, prefix, cursor, q, pageSize, bud
         // after it — no track is shown twice or skipped.
         page.nextCursor = file.key;
         filled = true;
+
+        // `hasMore` must mean "a later page can still show something", not just
+        // "this page filled". Otherwise a filter whose last match lands exactly
+        // on the page boundary would offer a next page that is empty. A
+        // truncated listing may still hold a match we have not read, so it stays
+        // a maybe; an untruncated one can answer exactly from what it already
+        // returned.
+        const laterMatch = listing.files
+          .slice(fileIndex + 1)
+          .some((candidate) => isTrackName(candidate.name) && matchesFilter(candidate, q));
+        page.hasMore = listing.isTruncated || laterMatch;
+        if (!page.hasMore) page.nextCursor = null;
         break;
       }
     }
 
-    if (filled) {
-      page.hasMore = true;
-      return page;
-    }
+    if (filled) return page;
 
     if (!listing.isTruncated || !listing.nextCursor) {
       page.hasMore = false;
@@ -271,8 +281,10 @@ export function describeSortLabel(sort, order) {
  */
 export function describeBrowseNotice(page, { sort, order, q } = {}) {
   const shown = page.tracks.length;
+  const folderCount = (page.folders ?? []).length;
   const sortedWithinPage = sort !== "name" || order === "desc";
   const track = (count) => `${count} track${count === 1 ? "" : "s"}`;
+  const folder = (count) => `${count} folder${count === 1 ? "" : "s"}`;
   const object = (count) => `${count} object${count === 1 ? "" : "s"}`;
   const scanBound = MAX_SCANNED_OBJECTS.toLocaleString("en-US");
 
@@ -293,7 +305,16 @@ export function describeBrowseNotice(page, { sort, order, q } = {}) {
     return parts.join(" ");
   }
 
-  const parts = [`S3 lists objects in ascending key order; this page shows ${track(shown)}.`];
+  // Lead with what the visitor can act on, not with S3's ordering rules. The
+  // per-page sort caveat below still states the bound whenever it matters.
+  const parts = [];
+  if (shown === 0 && folderCount > 0) {
+    parts.push(`${folder(folderCount)}. Open one to see its tracks.`);
+  } else if (shown > 0) {
+    parts.push(`${track(shown)}${folderCount ? `, ${folder(folderCount)}` : ""}.`);
+  } else {
+    parts.push("0 tracks.");
+  }
   if (page.scannedPages > 1) {
     parts.push(`It took ${page.scannedPages} listing pages to fill this page, because the folder also holds other files.`);
   }
@@ -316,9 +337,6 @@ export function describeBrowseNotice(page, { sort, order, q } = {}) {
   }
   if (sortedWithinPage) {
     parts.push(`Sorted by ${describeSortLabel(sort, order)} — within this page (${track(shown)}) only, not across the folder.`);
-  }
-  if (shown === 0 && (page.folders ?? []).length === 0) {
-    parts.push("This folder has no MP3 files at this position.");
   }
   return parts.join(" ");
 }

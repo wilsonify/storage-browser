@@ -5,8 +5,9 @@
 // What is real here:
 //   * wrangler dev runs the Worker bundle in workerd (same code path as a deploy)
 //   * the Worker talks to S3 over HTTP with the AWS SDK, header-signed
-//   * every presigned URL in the rendered HTML is fetched and its SigV4 signature
-//     is verified by the mock, which recomputes it with node:crypto
+//   * every presigned URL the Worker hands out (track page and /api/play) is
+//     fetched and its SigV4 signature is verified by the mock, which recomputes
+//     it with node:crypto
 //   * a Range request against the playback URL must answer 206, which is the
 //     mechanism the browser uses to seek
 //
@@ -253,10 +254,12 @@ async function checkUnconfiguredEntry(prodPort) {
     await waitForHealth(prodBase, child);
     const browse = await fetch(`${prodBase}/browse`, { redirect: "manual" });
     const body = await browse.text();
+    const play = await fetch(`${prodBase}/api/play?key=albums%2Falpha%2F01-intro.mp3&prefix=albums%2Falpha%2F`, { redirect: "manual" });
 
     console.log("\nunconfigured production entry");
     check("production without Access settings fails closed with 503", browse.status === 503, `status ${browse.status}`);
     check("the 503 says the deployment is not configured", /Authentication is not configured/.test(body));
+    check("an unconfigured playback API fails closed too", play.status === 503, `status ${play.status}`);
     check("an unconfigured deployment never reaches storage", mock.stats.list === before, `list calls went from ${before} to ${mock.stats.list}`);
   } finally {
     await stopChild(child);
@@ -302,9 +305,11 @@ async function checkProductionEntry(prodPort) {
     const browse = await fetch(`${prodBase}/browse`, { redirect: "manual" });
     const body = await browse.text();
     const asset = await fetch(`${prodBase}/styles.css`, { redirect: "manual" });
+    const play = await fetch(`${prodBase}/api/play?key=albums%2Falpha%2F01-intro.mp3&prefix=albums%2Falpha%2F`, { redirect: "manual" });
 
     console.log("\nproduction entry");
     check("production /api/health stays public", health.status === 200, `status ${health.status}`);
+    check("production playback API requires a token", play.status === 401, `status ${play.status}`);
     check(
       "production /browse without a token is 401",
       browse.status === 401 && browse.headers.get("www-authenticate") === "Bearer",
@@ -331,8 +336,10 @@ try {
   const root = await page("/browse");
   check("root /browse returns 200", root.status === 200, `status ${root.status}`);
   check("root lists the top-level folders", ["albums", "bulk", "misc", "scan"].every((name) => root.html.includes(`href="/browse?prefix=${name}%2F"`)));
-  check("root notice states S3 order", /ascending key order/.test(root.html));
-  check("root has no tracks and says so", /This folder has no MP3 tracks\./.test(root.html));
+  check("root counts its folders and points into them", /4 folders\. Open one to see its tracks\./.test(root.html), firstMatch(root.html, /<p class="notice" role="status">([^<]*)</) || "no notice");
+  check("root does not claim an empty folder", !/This folder has no MP3 tracks/.test(root.html));
+  check("root does not lecture about S3 ordering", !/ascending key order/.test(root.html));
+  check("root renders no play control for nothing", (root.html.match(/data-play-key=/g) || []).length === 0);
   check("page shell has a skip link and landmarks", /class="skip-link" href="#main"/.test(root.html) && /<main id="main">/.test(root.html));
 
   const albums = await page("/browse?prefix=albums%2F");
@@ -348,6 +355,9 @@ try {
   check("tracks show size and a compact UTC date", /<span class="track-meta" title="2024-05-01 10:00:00 UTC">2\.0 KB · 1 May 2024<\/span>/.test(alpha.html));
   check("non-MP3 objects are counted, not hidden", /Not shown: 1 object that is not MP3 audio\./.test(alpha.html));
   check("no browsing request signs a URL", !/X-Amz-Signature/.test(alpha.html), "a listing page rendered a signed URL");
+  check("every listed track has a hidden play control", (alpha.html.match(/class="track-play"/g) || []).length === 2 && !/class="track-play" type="button"(?! hidden)/.test(alpha.html));
+  check("a list control carries its folder context", /data-play-key="albums\/alpha\/01-intro\.mp3" data-play-prefix="albums\/alpha\/"/.test(alpha.html));
+  check("the now-playing region is labelled and starts hidden", /<section class="now-playing" id="now-playing" aria-label="Now playing" hidden>/.test(alpha.html));
   check(
     "a grid render makes no per-track object call",
     afterGrid.head === beforeGrid.head && afterGrid.get === beforeGrid.get,
@@ -361,6 +371,12 @@ try {
   check("page 1 offers a keyset cursor for page 2", Boolean(nextHref) && /after=bulk%2F12\.mp3/.test(nextHref), nextHref || "no next link");
   check("page 1 has no no-op First page link", !/<a class="first"/.test(page1.html));
 
+  check(
+    "the list player can continue past the first page",
+    /id="now-playing-continue" href="\/browse\?prefix=bulk%2F&amp;after=bulk%2F12\.mp3" hidden/.test(page1.html),
+    "the now-playing bar has no boundary link",
+  );
+
   const page2 = await page(unescapeAttribute(nextHref || "/browse?prefix=bulk%2F"));
   check("page 2 returns 200", page2.status === 200, `status ${page2.status}`);
   check("page 2 continues exactly after the cursor", JSON.stringify(trackTitles(page2.html).slice(0, 3)) === JSON.stringify(["13", "14", "15"]), JSON.stringify(trackTitles(page2.html).slice(0, 3)));
@@ -370,6 +386,12 @@ try {
   check("page 3 holds the remainder", (page3.html.match(/class="track"/g) || []).length === 6, `${(page3.html.match(/class="track"/g) || []).length} tracks`);
   check("page 3 says the listing ended", /End of this listing/.test(page3.html));
   check("page 3 offers a First page link", /<a class="first" href="\/browse\?prefix=bulk%2F">First page<\/a>/.test(page3.html));
+  check("the last page has no continue link in the player", !/now-playing-continue/.test(page3.html));
+
+  const exactFill = await page("/browse?prefix=bulk%2F&q=1");
+  check("a filter that ends exactly on the page boundary has no next page", /End of this listing/.test(exactFill.html) && !/<a class="next"/.test(exactFill.html), firstMatch(exactFill.html, /<p class="notice" role="status">([^<]*)</) || "no notice");
+  const exactTrack = await page("/track?key=bulk%2F21.mp3&prefix=bulk%2F&q=1");
+  check("a boundary track with no later match does not offer an empty page", /Track 12 of 12 on this page/.test(exactTrack.html) && !/Continue to the next page/.test(exactTrack.html), firstMatch(exactTrack.html, /Track \d+ of \d+ on this page/) || "no position");
 
   /* --- in-page sort ------------------------------------------------------ */
   const sorted = await page("/browse?prefix=albums%2Falpha%2F&sort=size&order=desc");
@@ -396,6 +418,20 @@ try {
   const filtered = await page("/browse?prefix=albums%2Falpha%2F&q=theme");
   check("filter reports matched versus examined", /Matched 1 of 3 examined objects for “theme”/.test(filtered.html), firstMatch(filtered.html, /<p class="notice" role="status">([^<]*)</) || "no notice");
 
+  const filteredPage1 = await page("/browse?prefix=bulk%2F&q=mp3&sort=size&order=desc");
+  const filterNext = firstMatch(filteredPage1.html, /<a class="next" rel="next" href="([^"]+)"/);
+  check(
+    "the pager keeps the filter, sort and order",
+    Boolean(filterNext) && /after=bulk%2F12\.mp3/.test(filterNext) && /q=mp3/.test(filterNext) && /sort=size/.test(filterNext) && /order=desc/.test(filterNext),
+    filterNext || "no next link",
+  );
+  const filteredPage2 = filterNext ? await page(unescapeAttribute(filterNext)) : null;
+  check(
+    "page 2 still filters and sorts the same way",
+    Boolean(filteredPage2) && /Matched 12 of \d+ examined objects for “mp3”/.test(filteredPage2.html) && /Ordered by size \(descending\) within these 12 results only/.test(filteredPage2.html),
+    filteredPage2 ? firstMatch(filteredPage2.html, /Matched[^<]*/) : "no page 2",
+  );
+
   const bounded = await page("/browse?prefix=scan%2F&q=needle");
   check("filter stops at the 1,000-object bound", /Matched 0 of 1,000 examined objects/.test(bounded.html), firstMatch(bounded.html, /<p class="notice" role="status">([^<]*)</) || "no notice");
   check("filter admits the bound hid possible matches", /The scan stopped at that limit, so a later object may also match/.test(bounded.html));
@@ -408,7 +444,7 @@ try {
   const intro = await page("/track?key=albums%2Falpha%2F01-intro.mp3&prefix=albums%2Falpha%2F");
   const afterTrack = statsSnapshot();
   check("track page returns 200", intro.status === 200, `status ${intro.status}`);
-  check("track page renders a native player", /<audio class="player" controls preload="metadata" src="/.test(intro.html));
+  check("track page renders a native player", /<audio class="player" controls preload="metadata" aria-label="Player for 01-intro" src="/.test(intro.html));
   check("track page states the position on the page", /Track 1 of 2 on this page/.test(intro.html));
   check("track page links to the next track", /<a rel="next" href="\/track\?key=albums%2Falpha%2F02-theme\.mp3/.test(intro.html));
   check("track page has no previous track", /No previous track on this page/.test(intro.html));
@@ -435,15 +471,29 @@ try {
     `get +${afterTrack.get - beforeTrack.get}`,
   );
 
-  const playUrl = unescapeAttribute(firstMatch(intro.html, /<audio class="player" controls preload="metadata" src="([^"]+)"/) || "about:blank");
+  const playUrl = unescapeAttribute(firstMatch(intro.html, /<audio class="player" controls preload="metadata" aria-label="[^"]+" src="([^"]+)"/) || "about:blank");
   check("the playback URL is presigned against the bucket", playUrl.startsWith(mock.origin) && playUrl.includes("X-Amz-Signature="), playUrl);
   check("the playback URL asks for an audio type", playUrl.includes("response-content-type=audio%2Fmpeg"), playUrl);
 
-  const downloadUrl = unescapeAttribute(firstMatch(intro.html, /<a class="button" href="([^"]*response-content-disposition[^"]*)" rel="nofollow">Download the track</) || "about:blank");
+  const downloadUrl = unescapeAttribute(firstMatch(intro.html, /<a class="button" href="([^"]*response-content-disposition[^"]*)" rel="nofollow"[^>]*>Download the track</) || "about:blank");
 
   const theme = await page("/track?key=albums%2Falpha%2F02-theme.mp3&prefix=albums%2Falpha%2F");
   check("the last track has a previous link", /<a rel="prev" href="\/track\?key=albums%2Falpha%2F01-intro\.mp3/.test(theme.html));
   check("the last track says there is no next track", /No next track on this page/.test(theme.html));
+
+  const boundary = await page("/track?key=bulk%2F12.mp3&prefix=bulk%2F&q=mp3&sort=size&order=desc");
+  check("the last track of a page offers the next page", /Track 12 of 12 on this page/.test(boundary.html) && /Continue to the next page/.test(boundary.html), firstMatch(boundary.html, /Continue to the next page/) || "no boundary link");
+  const boundaryHref = firstMatch(boundary.html, /<a rel="next" href="([^"]+)">Continue to the next page</);
+  check(
+    "the boundary link keeps folder, filter, sort and order",
+    Boolean(boundaryHref) && /prefix=bulk%2F/.test(boundaryHref) && /after=bulk%2F12\.mp3/.test(boundaryHref) && /q=mp3/.test(boundaryHref) && /sort=size/.test(boundaryHref) && /order=desc/.test(boundaryHref),
+    boundaryHref || "no boundary link",
+  );
+  check("a boundary link does not auto-advance into a listing", !/data-next=/.test(boundary.html));
+
+  const boundaryNext = boundaryHref ? await page(unescapeAttribute(boundaryHref)) : null;
+  check("the next page keeps the filter", Boolean(boundaryNext) && /Matched 12 of \d+ examined objects for “mp3”/.test(boundaryNext.html), boundaryNext ? firstMatch(boundaryNext.html, /Matched[^<]*/) : "no page");
+  check("the next page keeps the sort", Boolean(boundaryNext) && /Ordered by size \(descending\) within these 12 results only/.test(boundaryNext.html));
 
   const middle = await page("/track?key=bulk%2F05.mp3&prefix=bulk%2F");
   check("a middle track is positioned within its page", /Track 5 of 12 on this page/.test(middle.html), firstMatch(middle.html, /Track \d+ of \d+ on this page/) || "no position");
@@ -500,16 +550,73 @@ try {
     download.headers.get("content-type") || "no content-type",
   );
 
+  /* --- signed URLs on demand -------------------------------------------- */
+  console.log("/api/play");
+  const beforeApi = statsSnapshot();
+  const api = await fetch(`${base}/api/play?key=albums%2Falpha%2F01-intro.mp3&prefix=albums%2Falpha%2F`);
+  const apiBody = api.status === 200 ? await api.json() : {};
+  const afterApi = statsSnapshot();
+  check("the playback API returns a signed URL", api.status === 200 && typeof apiBody.url === "string" && apiBody.url.includes("X-Amz-Signature="), `status ${api.status}`);
+  check("the playback API is no-store", (api.headers.get("cache-control") || "").includes("no-store"), api.headers.get("cache-control") || "no cache-control");
+  check("the playback API states its expiry", typeof apiBody.expiresAt === "string" && !Number.isNaN(Date.parse(apiBody.expiresAt)), apiBody.expiresAt || "no expiry");
+  check(
+    "minting a playback URL makes no S3 request",
+    afterApi.head === beforeApi.head && afterApi.get === beforeApi.get && afterApi.list === beforeApi.list,
+    JSON.stringify({ beforeApi, afterApi }),
+  );
+
+  const apiRange = await fetch(apiBody.url || "about:blank", { headers: { Range: "bytes=1024-" } });
+  check(
+    "a URL from the playback API streams a seek",
+    apiRange.status === 206 && apiRange.headers.get("content-range") === "bytes 1024-2047/2048",
+    `${apiRange.status} ${apiRange.headers.get("content-range")}`,
+  );
+
+  const beforeRejects = statsSnapshot();
+  const rejectedRequests = [
+    ["a missing key", "/api/play?prefix=albums%2Falpha%2F"],
+    ["a missing prefix", "/api/play?key=albums%2Falpha%2F01-intro.mp3"],
+    ["a key outside the folder", "/api/play?key=albums%2Fbeta%2F01-one.mp3&prefix=albums%2Falpha%2F"],
+    ["a non-MP3 key", "/api/play?key=albums%2Falpha%2Fnotes.txt&prefix=albums%2Falpha%2F"],
+    ["a traversal key", "/api/play?key=..%2Fsecret.mp3&prefix="],
+    ["a leading slash", "/api/play?key=%2Falbums%2Falpha%2F01-intro.mp3&prefix=albums%2Falpha%2F"],
+    ["a NUL byte", "/api/play?key=albums%2Falpha%2F%00.mp3&prefix=albums%2Falpha%2F"],
+    ["a malformed percent escape", "/api/play?key=albums%2F%E0%A4%A.mp3&prefix=albums%2F"],
+  ];
+  for (const [name, path] of rejectedRequests) {
+    const response = await fetch(`${base}${path}`);
+    const body = response.status === 400 ? await response.json() : {};
+    check(`/api/play rejects ${name} with JSON`, response.status === 400 && typeof body.error === "string", `${response.status} ${JSON.stringify(body)}`);
+  }
+  const afterRejects = statsSnapshot();
+  check(
+    "rejected playback requests never reach S3",
+    afterRejects.head === beforeRejects.head && afterRejects.get === beforeRejects.get && afterRejects.list === beforeRejects.list,
+    JSON.stringify({ beforeRejects, afterRejects }),
+  );
+
+  const apiHead = await fetch(`${base}/api/play?key=albums%2Falpha%2F01-intro.mp3&prefix=albums%2Falpha%2F`, { method: "HEAD" });
+  check("the playback API refuses HEAD", apiHead.status === 405 && apiHead.headers.get("allow") === "GET", `${apiHead.status} allow=${apiHead.headers.get("allow")}`);
+
   /* --- the page is styled and scripted ---------------------------------- */
   console.log("assets");
   const css = await fetch(`${base}/styles.css`);
   const cssBody = await css.text();
   const script = await fetch(`${base}/player.js`);
   const scriptBody = await script.text();
+  const stateModule = await fetch(`${base}/player-state.mjs`);
+  const stateBody = await stateModule.text();
   check("the stylesheet is served as CSS", css.status === 200 && /^text\/css/.test(css.headers.get("content-type") || ""), `${css.status} ${css.headers.get("content-type")}`);
   check("the stylesheet is a real stylesheet", cssBody.includes("--paper") && cssBody.length > 2000, `${cssBody.length} bytes`);
   check("the player script is served as JavaScript", script.status === 200 && /javascript/.test(script.headers.get("content-type") || ""), `${script.status} ${script.headers.get("content-type")}`);
   check("the player script can reveal the expired-link notice", scriptBody.includes("player-expired") && scriptBody.includes("auto-advance"), "the script cannot explain an expired link");
+  check("the player script drives the list player", scriptBody.includes("list-player") && scriptBody.includes("/api/play") && scriptBody.includes("AbortController"), "the script cannot play a list");
+  check("the player imports its state module", scriptBody.includes("player-state.mjs") && stateBody.includes("shouldRetry"), "the state module is not wired");
+  check(
+    "the player state module is served as JavaScript",
+    stateModule.status === 200 && /javascript/.test(stateModule.headers.get("content-type") || ""),
+    `${stateModule.status} ${stateModule.headers.get("content-type")}`,
+  );
 
   /* --- nothing is proxied ----------------------------------------------- */
   const proxied = await fetch(`${base}/albums/alpha/01-intro.mp3`);
@@ -546,7 +653,9 @@ try {
   /* --- overall health ---------------------------------------------------- */
   const serverErrors = statuses.filter((entry) => entry.status >= 500);
   check("no request returned a 5xx", serverErrors.length === 0, JSON.stringify(serverErrors));
-  const bodies = [root, albums, alpha, page1, page2, page3, sorted, filtered, bounded, unfilteredScan, intro, theme, middle, denied, missing, nonAudio];
+  const bodies = [root, albums, alpha, page1, page2, page3, sorted, filtered, filteredPage1, bounded, unfilteredScan, intro, theme, boundary, middle, denied, missing, nonAudio].filter(Boolean);
+  if (filteredPage2) bodies.push(filteredPage2);
+  if (boundaryNext) bodies.push(boundaryNext);
   check("no page leaked an internal error message", bodies.every((entry) => !/Request failed|TypeError|at Object\.|stack trace/.test(entry.html)));
   check(
     "every HTML page is no-store",

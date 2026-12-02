@@ -38,7 +38,7 @@ test("the production config points at the authenticated entry", () => {
 
 test("static assets are confined to public/ and reach the Worker first", () => {
   assert.deepEqual(production.assets, { directory: "./public", binding: "ASSETS", run_worker_first: true });
-  assert.deepEqual(readdirSync(join(root, "public")).sort(), ["player.js", "styles.css"]);
+  assert.deepEqual(readdirSync(join(root, "public")).sort(), ["player-state.mjs", "player.js", "styles.css"]);
 });
 
 test("every Worker variable is a string", () => {

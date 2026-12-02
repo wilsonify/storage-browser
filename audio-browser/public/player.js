@@ -62,12 +62,18 @@ import { nextIndex, previousIndex, resumeTarget, shouldRetry } from "./player-st
     // Revealed only now, so a browser without JavaScript keeps plain links.
     for (const button of buttons) button.hidden = false;
 
+    function titleOf(button) {
+      return button.closest(".track-row")?.querySelector(".track-title")?.textContent || button.dataset.playKey;
+    }
+
     function render() {
       buttons.forEach((button, index) => {
         const active = index === current;
         const playing = active && !audio.paused && !audio.ended;
         button.setAttribute("aria-pressed", playing ? "true" : "false");
-        button.setAttribute("aria-label", `${playing ? "Pause" : "Play"} ${button.dataset.playTitle}`);
+        button.setAttribute("aria-label", `${playing ? "Pause" : "Play"} ${titleOf(button)}`);
+        const glyph = button.querySelector(".track-play-glyph");
+        if (glyph) glyph.textContent = playing ? "❚❚" : "▶";
         button.classList.toggle("is-active", active);
       });
       previous.disabled = current <= 0;
@@ -89,7 +95,7 @@ import { nextIndex, previousIndex, resumeTarget, shouldRetry } from "./player-st
     }
 
     async function requestUrl(button, signal) {
-      const params = new URLSearchParams({ key: button.dataset.playKey, prefix: button.dataset.playPrefix });
+      const params = new URLSearchParams({ key: button.dataset.playKey, prefix: bar.dataset.playPrefix ?? "" });
       const response = await fetch(`/api/play?${params}`, {
         signal,
         credentials: "same-origin",
@@ -111,8 +117,16 @@ import { nextIndex, previousIndex, resumeTarget, shouldRetry } from "./player-st
       controller = request;
 
       // Choosing a new row stops the old track at once; the new one is only
-      // claimed as playing after its URL resolves.
+      // claimed as playing after its URL resolves. Clearing the source also
+      // stops a second click on the same row from re-playing the old track
+      // while its replacement URL is still in flight.
       if (!audio.paused) audio.pause();
+      audio.removeAttribute("src");
+      try {
+        audio.load();
+      } catch {
+        // Nothing to reset in older engines.
+      }
 
       current = index;
       // Only an explicit retry may retry again. Deriving this from `resumeAt`
@@ -121,7 +135,7 @@ import { nextIndex, previousIndex, resumeTarget, shouldRetry } from "./player-st
       pendingResume = resumeAt;
       clearError();
       bar.hidden = false;
-      title.textContent = button.dataset.playTitle;
+      title.textContent = titleOf(button);
       render();
 
       try {

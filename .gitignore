@@ -55,3 +55,12 @@ photo-browser/wrangler.e2e.jsonc
 photo-browser/coverage/
 photo-browser/.wrangler/
 
+# audio-browser local Worker configuration (copy the .example files)
+audio-browser/wrangler.jsonc
+audio-browser/wrangler.dev.jsonc
+audio-browser/wrangler.e2e.jsonc
+
+# audio-browser coverage report and dry-run/e2e bundles (regenerated)
+audio-browser/coverage/
+audio-browser/.wrangler/
+

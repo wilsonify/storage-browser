@@ -62,13 +62,13 @@ function layout({ title, body }) {
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
 <meta name="robots" content="noindex, nofollow">
-<title>${escapeHtml(title)}</title>
+<title>${escapeHtml(title)} · Audio Browser</title>
 <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
 <a class="skip-link" href="#main">Skip to content</a>
 ${body}
-<script src="/player.js" defer></script>
+<script type="module" src="/player.js"></script>
 </body>
 </html>
 `;
@@ -135,8 +135,12 @@ function folderSection(model) {
 }
 
 function trackRow(track) {
-  return `<li><a class="track" href="${escapeHtml(track.href)}">
-<span class="track-icon" aria-hidden="true">▶</span>
+  // The button is hidden until player.js reveals it, so a browser without
+  // JavaScript keeps the plain link to the track page and never sees a dead
+  // control. The signed URL is fetched per play from /api/play, not put here.
+  return `<li class="track-row">
+<button class="track-play" type="button" hidden aria-pressed="false" aria-label="Play ${escapeHtml(track.title)}" data-play-key="${escapeHtml(track.key)}" data-play-prefix="${escapeHtml(track.playPrefix)}" data-play-title="${escapeHtml(track.title)}"><span aria-hidden="true">▶</span></button>
+<a class="track" href="${escapeHtml(track.href)}">
 <span class="track-text">
 <span class="track-title" title="${escapeHtml(track.name)}">${escapeHtml(track.title)}</span>
 <span class="track-meta" title="${escapeHtml(track.modifiedLabel)}">${escapeHtml(track.sizeLabel)} · ${escapeHtml(track.dateLabel)}</span>
@@ -151,6 +155,8 @@ function trackSection(model) {
 <ul class="tracks">${model.tracks.map(trackRow).join("")}</ul>
 </section>`;
   }
+
+  if (!model.emptyMessage) return "";
 
   return `<div class="empty">
 <p>${escapeHtml(model.emptyMessage)}</p>
@@ -167,6 +173,27 @@ ${model.nextHref ? `<a class="next" rel="next" href="${escapeHtml(model.nextHref
 </nav>`;
 }
 
+function nowPlayingBar(model) {
+  // Shown by player.js only when the last row on this page is selected and a
+  // later page exists, so list playback never dead-ends silently.
+  const continueLink = model.nextHref
+    ? `<a class="now-playing-continue" id="now-playing-continue" href="${escapeHtml(model.nextHref)}" hidden>Continue to the next page</a>`
+    : "";
+
+  return `<section class="now-playing" id="now-playing" aria-label="Now playing" hidden>
+<div class="now-playing-head">
+<p class="now-playing-title" id="now-playing-title"></p>
+<p class="now-playing-error" id="now-playing-error" role="status" hidden></p>
+</div>
+<audio class="now-playing-audio" id="list-player" controls preload="metadata" aria-label="Track player"></audio>
+<div class="now-playing-controls">
+<button type="button" class="now-playing-step" data-player-prev disabled>Previous</button>
+<button type="button" class="now-playing-step" data-player-next disabled>Next</button>
+${continueLink}
+</div>
+</section>`;
+}
+
 export function renderBrowsePage(model) {
   const body = `${header(model.crumbs)}
 <main id="main">
@@ -176,7 +203,8 @@ ${toolbar(model.toolbar)}
 ${folderSection(model)}
 ${trackSection(model)}
 ${pager(model)}
-</main>`;
+</main>
+${nowPlayingBar(model)}`;
 
   return layout({ title: model.title, body });
 }
@@ -197,7 +225,7 @@ function player(model) {
     ? ` <a href="${escapeHtml(model.downloadUrl)}" rel="nofollow">Download the track</a> instead.`
     : "";
 
-  return `<audio class="player" controls preload="metadata" src="${escapeHtml(model.playUrl)}"${autoAdvance}>
+  return `<audio class="player" controls preload="metadata" aria-label="Player for ${escapeHtml(model.title)}" src="${escapeHtml(model.playUrl)}"${autoAdvance}>
 <p class="player-fallback">This browser cannot play MP3 audio inline.${fallback}</p>
 </audio>
 <p class="player-note">Streaming straight from object storage. This link is signed until ${escapeHtml(model.expiresAtLabel)} (${escapeHtml(model.ttlMinutes)} minutes from now); a seek after that fails until the page is reloaded.</p>
@@ -206,9 +234,15 @@ function player(model) {
 
 export function renderTrackPage(model) {
   const actions = `<div class="track-actions">
-${model.downloadUrl ? `<a class="button" href="${escapeHtml(model.downloadUrl)}" rel="nofollow">Download the track</a>` : ""}
+${model.downloadUrl ? `<a class="button" href="${escapeHtml(model.downloadUrl)}" rel="nofollow" aria-label="Download ${escapeHtml(model.name)}">Download the track</a>` : ""}
 <a class="track-back" href="${escapeHtml(model.backHref)}">Back to the folder</a>
 </div>`;
+
+  const nextStep = model.nextHref
+    ? `<a rel="next" href="${escapeHtml(model.nextHref)}">Next track</a>`
+    : model.continueHref
+      ? `<a rel="next" href="${escapeHtml(model.continueHref)}">Continue to the next page</a>`
+      : `<span class="muted">No next track on this page</span>`;
 
   const navigation = `<nav class="track-nav" aria-label="Tracks">
 <div class="track-step">${
@@ -216,11 +250,7 @@ ${model.downloadUrl ? `<a class="button" href="${escapeHtml(model.downloadUrl)}"
       ? `<a rel="prev" href="${escapeHtml(model.prevHref)}">Previous track</a>`
       : `<span class="muted">No previous track on this page</span>`
   }</div>
-<div class="track-step">${
-    model.nextHref
-      ? `<a rel="next" href="${escapeHtml(model.nextHref)}">Next track</a>`
-      : `<span class="muted">No next track on this page</span>`
-  }</div>
+<div class="track-step">${nextStep}</div>
 </nav>`;
 
   const objectSection = `<details class="panel disclosure">

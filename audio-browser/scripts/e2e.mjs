@@ -356,8 +356,9 @@ try {
   check("non-MP3 objects are counted, not hidden", /Not shown: 1 object that is not MP3 audio\./.test(alpha.html));
   check("no browsing request signs a URL", !/X-Amz-Signature/.test(alpha.html), "a listing page rendered a signed URL");
   check("every listed track has a hidden play control", (alpha.html.match(/class="track-play"/g) || []).length === 2 && !/class="track-play" type="button"(?! hidden)/.test(alpha.html));
-  check("a list control carries its folder context", /data-play-key="albums\/alpha\/01-intro\.mp3" data-play-prefix="albums\/alpha\/"/.test(alpha.html));
-  check("the now-playing region is labelled and starts hidden", /<section class="now-playing" id="now-playing" aria-label="Now playing" hidden>/.test(alpha.html));
+  check("the list carries its folder context once", /id="now-playing" aria-label="Now playing" data-play-prefix="albums\/alpha\/"/.test(alpha.html) && !/<button class="track-play"[^>]*data-play-prefix/.test(alpha.html));
+  check("the now-playing region is labelled and starts hidden", /<section class="now-playing" id="now-playing" aria-label="Now playing"[^>]* hidden>/.test(alpha.html));
+  check("track changes are announced", /id="now-playing-title" role="status" aria-live="polite" aria-atomic="true"/.test(alpha.html));
   check(
     "a grid render makes no per-track object call",
     afterGrid.head === beforeGrid.head && afterGrid.get === beforeGrid.get,
@@ -390,6 +391,7 @@ try {
 
   const exactFill = await page("/browse?prefix=bulk%2F&q=1");
   check("a filter that ends exactly on the page boundary has no next page", /End of this listing/.test(exactFill.html) && !/<a class="next"/.test(exactFill.html), firstMatch(exactFill.html, /<p class="notice" role="status">([^<]*)</) || "no notice");
+  check("the exact-fill scan counts every object it inspected", /Matched 12 of 30 examined objects for “1”; this page shows 12 tracks\./.test(exactFill.html), firstMatch(exactFill.html, /Matched[^<]*/) || "no notice");
   const exactTrack = await page("/track?key=bulk%2F21.mp3&prefix=bulk%2F&q=1");
   check("a boundary track with no later match does not offer an empty page", /Track 12 of 12 on this page/.test(exactTrack.html) && !/Continue to the next page/.test(exactTrack.html), firstMatch(exactTrack.html, /Track \d+ of \d+ on this page/) || "no position");
 
@@ -416,7 +418,7 @@ try {
   );
 
   const filtered = await page("/browse?prefix=albums%2Falpha%2F&q=theme");
-  check("filter reports matched versus examined", /Matched 1 of 3 examined objects for “theme”/.test(filtered.html), firstMatch(filtered.html, /<p class="notice" role="status">([^<]*)</) || "no notice");
+  check("filter reports matched versus examined", /Matched 1 of 3 examined objects for “theme”; this page shows 1 track\./.test(filtered.html), firstMatch(filtered.html, /<p class="notice" role="status">([^<]*)</) || "no notice");
 
   const filteredPage1 = await page("/browse?prefix=bulk%2F&q=mp3&sort=size&order=desc");
   const filterNext = firstMatch(filteredPage1.html, /<a class="next" rel="next" href="([^"]+)"/);
@@ -428,12 +430,12 @@ try {
   const filteredPage2 = filterNext ? await page(unescapeAttribute(filterNext)) : null;
   check(
     "page 2 still filters and sorts the same way",
-    Boolean(filteredPage2) && /Matched 12 of \d+ examined objects for “mp3”/.test(filteredPage2.html) && /Ordered by size \(descending\) within these 12 results only/.test(filteredPage2.html),
+    Boolean(filteredPage2) && /Matched 13 of 13 examined objects for “mp3”; this page shows 12 tracks\./.test(filteredPage2.html) && /Ordered by size \(descending\) within these 12 results only/.test(filteredPage2.html),
     filteredPage2 ? firstMatch(filteredPage2.html, /Matched[^<]*/) : "no page 2",
   );
 
   const bounded = await page("/browse?prefix=scan%2F&q=needle");
-  check("filter stops at the 1,000-object bound", /Matched 0 of 1,000 examined objects/.test(bounded.html), firstMatch(bounded.html, /<p class="notice" role="status">([^<]*)</) || "no notice");
+  check("filter stops at the 1,000-object bound", /Matched 0 of 1,000 examined objects for “needle”; this page shows 0 tracks\./.test(bounded.html), firstMatch(bounded.html, /<p class="notice" role="status">([^<]*)</) || "no notice");
   check("filter admits the bound hid possible matches", /The scan stopped at that limit, so a later object may also match/.test(bounded.html));
   check("filter states the scan never covers the folder", /never the whole folder/.test(bounded.html));
   check("filtered empty state offers Clear filter", /Clear filter<\/a>/.test(bounded.html));
@@ -492,7 +494,8 @@ try {
   check("a boundary link does not auto-advance into a listing", !/data-next=/.test(boundary.html));
 
   const boundaryNext = boundaryHref ? await page(unescapeAttribute(boundaryHref)) : null;
-  check("the next page keeps the filter", Boolean(boundaryNext) && /Matched 12 of \d+ examined objects for “mp3”/.test(boundaryNext.html), boundaryNext ? firstMatch(boundaryNext.html, /Matched[^<]*/) : "no page");
+  check("the next page keeps the filter", Boolean(boundaryNext) && /Matched 13 of 13 examined objects for “mp3”; this page shows 12 tracks\./.test(boundaryNext.html), boundaryNext ? firstMatch(boundaryNext.html, /Matched[^<]*/) : "no page");
+  check("the lookahead match is counted as matched, not merely examined", /Matched 13 of 13 examined objects for “mp3”/.test(boundaryNext.html), boundaryNext ? firstMatch(boundaryNext.html, /Matched[^<]*/) : "no page");
   check("the next page keeps the sort", Boolean(boundaryNext) && /Ordered by size \(descending\) within these 12 results only/.test(boundaryNext.html));
 
   const middle = await page("/track?key=bulk%2F05.mp3&prefix=bulk%2F");

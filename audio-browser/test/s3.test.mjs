@@ -5,7 +5,10 @@ import { S3Client } from "@aws-sdk/client-s3";
 
 import {
   BudgetExhaustedError,
+  MAX_PLAYLIST_BYTES,
   MissingStorageConfigError,
+  PlaylistReadError,
+  PlaylistTooLargeError,
   S3Adapter,
   SubrequestBudget,
   getDefaultBucket,
@@ -19,7 +22,7 @@ import {
   validateCursor,
   validateObjectKey,
 } from "../src/s3.mjs";
-import { baseEnv } from "./helpers.mjs";
+import { baseEnv, createFakePresigner } from "./helpers.mjs";
 
 function stubClient(handler) {
   return { send: async (command) => handler(command) };
@@ -309,4 +312,290 @@ test("nextCursorOf takes the largest key or prefix", () => {
     nextCursorOf([{ prefix: "albums/beta/" }], [{ key: "albums/zeta.mp3" }]),
     "albums/zeta.mp3",
   );
+});
+
+/* ------------------------------------------------------- playlist reads -- */
+
+const PLAYLIST_KEY = "albums/list.m3u";
+
+function playlistAdapter(fetchImpl, options = {}) {
+  return new S3Adapter(baseEnv(), {
+    client: stubClient(() => {
+      throw new Error("the SDK client must not be used for a playlist read");
+    }),
+    presigner: options.presigner ?? createFakePresigner(),
+    fetchImpl,
+  });
+}
+
+function bytesOf(text) {
+  return new TextEncoder().encode(text);
+}
+
+function bodyResponse(bytes, init = {}) {
+  return new Response(bytes, init);
+}
+
+test("a playlist read is a 60-second ranged presigned GET with a one-unit budget", async () => {
+  const presigner = createFakePresigner();
+  let seen;
+  const text = "#EXTM3U\n01.mp3\n";
+  const adapter = playlistAdapter(
+    async (url, init) => {
+      seen = { url, init };
+      return bodyResponse(bytesOf(text), { status: 200 });
+    },
+    { presigner },
+  );
+  const budget = new SubrequestBudget(2);
+
+  const result = await adapter.readPlaylistObject(PLAYLIST_KEY, budget);
+
+  assert.equal(result.exists, true);
+  assert.equal(new TextDecoder().decode(result.bytes), text);
+  assert.equal(result.size, bytesOf(text).length);
+  assert.equal(budget.used, 1);
+  assert.equal(presigner.calls.length, 1);
+  assert.equal(presigner.calls[0].key, PLAYLIST_KEY);
+  assert.equal(presigner.calls[0].expiresIn, 60);
+  assert.equal(seen.init.headers.Range, `bytes=0-${MAX_PLAYLIST_BYTES}`);
+  assert.equal(seen.init.redirect, "manual");
+  assert.match(seen.url, /^https:\/\//);
+});
+
+test("an ignored Range is accepted only when the whole object is small", async () => {
+  const text = "#EXTM3U\n01.mp3\n";
+  const adapter = playlistAdapter(async () => bodyResponse(bytesOf(text), { status: 200 }));
+  const result = await adapter.readPlaylistObject(PLAYLIST_KEY);
+  assert.equal(result.exists, true);
+  assert.equal(result.bytes.length, bytesOf(text).length);
+});
+
+test("an ignored Range with an oversized body is rejected while streaming", async () => {
+  let cancelled = false;
+  let pulls = 0;
+  const chunk = new Uint8Array(16384);
+  const stream = new ReadableStream({
+    pull(controller) {
+      pulls += 1;
+      controller.enqueue(chunk);
+    },
+    cancel() {
+      cancelled = true;
+    },
+  });
+  const adapter = playlistAdapter(async () => new Response(stream, { status: 200 }));
+
+  await assert.rejects(() => adapter.readPlaylistObject(PLAYLIST_KEY), PlaylistTooLargeError);
+  assert.equal(cancelled, true, "the reader is cancelled at the cap");
+  assert.ok(pulls <= Math.ceil((MAX_PLAYLIST_BYTES + 1) / chunk.length) + 1);
+});
+
+test("a body of exactly the cap is accepted and one byte more is not", async () => {
+  const exact = new Uint8Array(MAX_PLAYLIST_BYTES);
+  const adapterExact = playlistAdapter(async () => bodyResponse(exact, { status: 200 }));
+  const result = await adapterExact.readPlaylistObject(PLAYLIST_KEY);
+  assert.equal(result.bytes.length, MAX_PLAYLIST_BYTES);
+
+  const over = new Uint8Array(MAX_PLAYLIST_BYTES + 1);
+  const adapterOver = playlistAdapter(async () => bodyResponse(over, { status: 200 }));
+  await assert.rejects(() => adapterOver.readPlaylistObject(PLAYLIST_KEY), PlaylistTooLargeError);
+});
+
+test("a valid 206 carries its end and total through", async () => {
+  const body = bytesOf("#EXTM3U\n01.mp3\n");
+  const adapter = playlistAdapter(async () =>
+    bodyResponse(body, {
+      status: 206,
+      headers: { "content-range": `bytes 0-${body.length - 1}/${body.length}`, "content-length": String(body.length) },
+    }),
+  );
+  const result = await adapter.readPlaylistObject(PLAYLIST_KEY);
+  assert.equal(result.bytes.length, body.length);
+  assert.equal(result.size, body.length);
+});
+
+test("a 206 at the exact cap is accepted", async () => {
+  const body = new Uint8Array(MAX_PLAYLIST_BYTES);
+  const adapter = playlistAdapter(async () =>
+    bodyResponse(body, {
+      status: 206,
+      headers: { "content-range": `bytes 0-${MAX_PLAYLIST_BYTES - 1}/${MAX_PLAYLIST_BYTES}`, "content-length": String(MAX_PLAYLIST_BYTES) },
+    }),
+  );
+  const result = await adapter.readPlaylistObject(PLAYLIST_KEY);
+  assert.equal(result.size, MAX_PLAYLIST_BYTES);
+});
+
+test("a 206 with a missing, malformed or misplaced Content-Range is rejected", async () => {
+  for (const headers of [
+    {},
+    { "content-range": "bytes 0-12" },
+    { "content-range": "bytes 0-12/*" },
+    { "content-range": "bytes 1-12/13" },
+    { "content-range": "items 0-12/13" },
+    { "content-range": "bytes 12-0/13" },
+  ]) {
+    const adapter = playlistAdapter(async () => bodyResponse(new Uint8Array(13), { status: 206, headers }));
+    await assert.rejects(() => adapter.readPlaylistObject(PLAYLIST_KEY), PlaylistReadError, JSON.stringify(headers));
+  }
+});
+
+test("a 206 whose body length disagrees with Content-Range is rejected", async () => {
+  const adapter = playlistAdapter(async () =>
+    bodyResponse(new Uint8Array(12), {
+      status: 206,
+      headers: { "content-range": "bytes 0-12/13", "content-length": "12" },
+    }),
+  );
+  await assert.rejects(() => adapter.readPlaylistObject(PLAYLIST_KEY), PlaylistReadError);
+});
+
+test("a 206 that stops short of the object total is rejected, not parsed as a shorter playlist", async () => {
+  const adapter = playlistAdapter(async () =>
+    bodyResponse(new Uint8Array(12), {
+      status: 206,
+      headers: { "content-range": "bytes 0-11/13", "content-length": "12" },
+    }),
+  );
+  await assert.rejects(
+    () => adapter.readPlaylistObject(PLAYLIST_KEY),
+    (error) => error instanceof PlaylistReadError && /whole playlist/.test(error.message),
+  );
+});
+
+test("a 206 that claims more than the cap is rejected", async () => {
+  for (const range of [
+    `bytes 0-${MAX_PLAYLIST_BYTES}/${MAX_PLAYLIST_BYTES}`,
+    `bytes 0-${MAX_PLAYLIST_BYTES - 1}/${MAX_PLAYLIST_BYTES + 1}`,
+  ]) {
+    const adapter = playlistAdapter(async () =>
+      bodyResponse(new Uint8Array(MAX_PLAYLIST_BYTES + 1), {
+        status: 206,
+        headers: { "content-range": range },
+      }),
+    );
+    await assert.rejects(() => adapter.readPlaylistObject(PLAYLIST_KEY), PlaylistTooLargeError, range);
+  }
+});
+
+test("a non-identity content encoding is rejected", async () => {
+  for (const encoding of ["gzip", "br", "deflate"]) {
+    const adapter = playlistAdapter(async () =>
+      bodyResponse(bytesOf("#EXTM3U\n"), { status: 200, headers: { "content-encoding": encoding } }),
+    );
+    await assert.rejects(() => adapter.readPlaylistObject(PLAYLIST_KEY), PlaylistReadError, encoding);
+  }
+
+  for (const encoding of ["identity", "IDENTITY", ""]) {
+    const adapter = playlistAdapter(async () =>
+      bodyResponse(bytesOf("#EXTM3U\n"), { status: 200, headers: { "content-encoding": encoding } }),
+    );
+    const result = await adapter.readPlaylistObject(PLAYLIST_KEY);
+    assert.equal(result.exists, true);
+  }
+});
+
+test("a declared Content-Length over the cap is rejected", async () => {
+  const adapter = playlistAdapter(async () =>
+    new Response(new Uint8Array(1), { status: 200, headers: { "content-length": String(MAX_PLAYLIST_BYTES + 1) } }),
+  );
+  await assert.rejects(() => adapter.readPlaylistObject(PLAYLIST_KEY), PlaylistTooLargeError);
+});
+
+test("a missing playlist is reported and a denied one is thrown", async () => {
+  const missing = playlistAdapter(async () => new Response("", { status: 404 }));
+  assert.deepEqual(await missing.readPlaylistObject(PLAYLIST_KEY), {
+    exists: false,
+    bucket: "audio-browser-test",
+    key: PLAYLIST_KEY,
+  });
+
+  const denied = playlistAdapter(async () =>
+    new Response("<Error><Code>AccessDenied</Code></Error>", { status: 403 }),
+  );
+  await assert.rejects(
+    () => denied.readPlaylistObject(PLAYLIST_KEY),
+    (error) => error.$metadata?.httpStatusCode === 403 && error.name === "AccessDenied",
+  );
+});
+
+test("a playlist read refuses a non-.m3u key before presigning", async () => {
+  let called = false;
+  const adapter = playlistAdapter(async () => {
+    called = true;
+    return new Response("");
+  });
+  await assert.rejects(() => adapter.readPlaylistObject("albums/list.mp3"), PlaylistReadError);
+  assert.equal(called, false);
+});
+
+test("a playlist read respects the subrequest budget before any network call", async () => {
+  let called = false;
+  const adapter = playlistAdapter(async () => {
+    called = true;
+    return new Response("");
+  });
+  await assert.rejects(() => adapter.readPlaylistObject(PLAYLIST_KEY, new SubrequestBudget(0)), BudgetExhaustedError);
+  assert.equal(called, false);
+});
+
+test("a playlist body is returned as bytes, not decoded by the adapter", async () => {
+  const raw = new Uint8Array([0xff, 0xfe, 0x00]);
+  const adapter = playlistAdapter(async () => bodyResponse(raw, { status: 200 }));
+  const result = await adapter.readPlaylistObject(PLAYLIST_KEY);
+  assert.deepEqual(Array.from(result.bytes), [0xff, 0xfe, 0x00]);
+});
+
+test("a response body that is not a stream is refused rather than buffered", async () => {
+  const adapter = playlistAdapter(async () => ({
+    status: 200,
+    headers: new Headers(),
+    body: { notAStream: true },
+  }));
+  await assert.rejects(() => adapter.readPlaylistObject(PLAYLIST_KEY), PlaylistReadError);
+});
+
+test("a 416 for a zero-byte object is an existing empty playlist", async () => {
+  const adapter = playlistAdapter(async () => ({
+    status: 416,
+    headers: new Headers({ "content-range": "bytes */0" }),
+    body: null,
+  }));
+  const result = await adapter.readPlaylistObject(PLAYLIST_KEY);
+  assert.equal(result.exists, true);
+  assert.equal(result.size, 0);
+  assert.equal(result.bytes.length, 0);
+});
+
+test("a 416 that is not the zero-byte shape is a clear read error", async () => {
+  const adapter = playlistAdapter(async () => ({
+    status: 416,
+    headers: new Headers({ "content-range": "bytes */12" }),
+    body: null,
+  }));
+  await assert.rejects(() => adapter.readPlaylistObject(PLAYLIST_KEY), PlaylistReadError);
+});
+
+test("a large S3 error body is capped before it is parsed", async () => {
+  let pulled = 0;
+  let cancelled = false;
+  const adapter = playlistAdapter(async () => {
+    const body = new ReadableStream({
+      pull(controller) {
+        pulled += 4096;
+        controller.enqueue(new Uint8Array(4096));
+        if (pulled > 64 * 1024) controller.close();
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    return new Response(body, { status: 403 });
+  });
+  await assert.rejects(() => adapter.readPlaylistObject(PLAYLIST_KEY));
+  // The reader keeps 8 KiB plus one overflow byte; a stream may prefetch a
+  // little more before the cancel lands, but it can never reach the 64 KiB body.
+  assert.ok(pulled <= 24 * 1024, `read ${pulled} bytes from an error body`);
+  assert.equal(cancelled, true, "the body reader must be cancelled at the cap");
 });

@@ -4,8 +4,9 @@
 //   1. GET /api/health        -> public, `{ok:true}`, no storage access
 //   2. every other path       -> Cloudflare Access JWT verified first
 //   3. /styles.css, /player.js, /player-state.mjs -> delegated to static assets
-//   4. /api/play              -> one signed playback URL, no storage call
-//   5. / , /browse , /track   -> one page render
+//   4. /api/play              -> one signed playback URL (playlist mode reads
+//                                the small .m3u again to prove membership)
+//   5. / , /browse , /track , /playlist -> one page render
 //   6. anything else          -> 404
 //
 // The Worker never streams audio. A track page mints one short-lived presigned
@@ -16,11 +17,17 @@ import { authenticate as verifyAccessToken } from "./auth.mjs";
 import {
   BudgetExhaustedError,
   MissingStorageConfigError,
+  PlaylistReadError,
+  PlaylistTooLargeError,
   S3Adapter,
   SubrequestBudget,
+  MAX_KEY_BYTES,
+  MAX_PLAYLIST_BYTES,
   MAX_SUBREQUESTS_PER_INVOCATION,
+  folderOf,
   getDefaultBucket,
   getEndpoint,
+  isDirectChildOf,
   sanitizePrefix,
   validateObjectKey,
 } from "./s3.mjs";
@@ -32,27 +39,37 @@ import {
   describeBrowseNotice,
   displayTitle,
   isTrackName,
+  MAX_PLAYLIST_SUMMARIES,
   parseBrowseParams,
   parsePageSize,
   parsePresignTtl,
   parseTrackParams,
+  playlistHref,
   sortTracks,
   trackHref,
 } from "./tracks.mjs";
+import {
+  PlaylistEncodingError,
+  PlaylistError,
+  decodePlaylistBytes,
+  formatDuration,
+  resolvePlaylist,
+} from "./m3u.mjs";
+import { isPlaylistName } from "./names.mjs";
 import {
   formatBytes,
   formatShortDate,
   formatTimestamp,
   renderBrowsePage,
   renderErrorPage,
+  renderPlaylistPage,
   renderTrackPage,
   renderUnauthorizedPage,
 } from "./html.mjs";
 
 const MAX_DIAGNOSTIC_NAME = 80;
-const MAX_KEY_BYTES = 1024;
 const STATIC_ASSETS = new Set(["/styles.css", "/player.js", "/player-state.mjs"]);
-const PAGE_PATHS = new Set(["/", "/browse", "/track"]);
+const PAGE_PATHS = new Set(["/", "/browse", "/track", "/playlist"]);
 const API_PATHS = new Set(["/api/play"]);
 
 export class DevelopmentAuthError extends Error {
@@ -91,6 +108,8 @@ function json(data, status = 200, extraHeaders = {}) {
     headers: {
       "Content-Type": "application/json; charset=utf-8",
       "Cache-Control": "no-store",
+      "Referrer-Policy": "no-referrer",
+      "X-Content-Type-Options": "nosniff",
       ...extraHeaders,
     },
   });
@@ -113,12 +132,66 @@ class InvalidPlayRequestError extends Error {
  * validation as the track page, plus S3's 1,024-byte limit and a control-character
  * check so a malformed key is a clean 400 instead of a signed URL.
  */
+/**
+ * A playlist must be a direct child of the folder it is played from, and its
+ * own folder — derived here, never supplied separately — is the only base an
+ * entry may resolve against.
+ */
+function validatePlaylistKey(rawKey, prefix) {
+  if (!rawKey || rawKey.startsWith("/")) {
+    throw new InvalidPlayRequestError("The playlist key is not a valid object key.");
+  }
+  if (/[\u0000-\u001f\u007f\ufffd]/.test(rawKey)) {
+    throw new InvalidPlayRequestError("The playlist key is not a valid object key.");
+  }
+
+  let key;
+  try {
+    key = validateObjectKey(rawKey);
+  } catch {
+    throw new InvalidPlayRequestError("The playlist key is not a valid object key.");
+  }
+  if (new TextEncoder().encode(key).length > MAX_KEY_BYTES) {
+    throw new InvalidPlayRequestError("The playlist key is too long.");
+  }
+  if (!isPlaylistName(key)) {
+    throw new InvalidPlayRequestError("Only .m3u playlists can be opened.");
+  }
+  if (!isDirectChildOf(key, prefix)) {
+    throw new InvalidPlayRequestError("That playlist is not inside the requested folder.");
+  }
+  return key;
+}
+
+function parsePlaylistPageParams(searchParams) {
+  if (!searchParams.has("key")) throw new InvalidPlayRequestError("A playlist key is required.");
+  if (!searchParams.has("prefix")) throw new InvalidPlayRequestError("A folder prefix is required.");
+
+  const rawKey = searchParams.get("key") ?? "";
+  const rawPrefix = searchParams.get("prefix") ?? "";
+  if (rawKey.startsWith("/")) throw new InvalidPlayRequestError("The playlist key is not a valid object key.");
+  if (/[\u0000-\u001f\u007f\ufffd]/.test(rawKey) || /[\u0000-\u001f\u007f\ufffd]/.test(rawPrefix)) {
+    throw new InvalidPlayRequestError("The playlist key is not a valid object key.");
+  }
+
+  let prefix;
+  try {
+    prefix = sanitizePrefix(rawPrefix);
+  } catch {
+    throw new InvalidPlayRequestError("The playlist key is not a valid object key.");
+  }
+
+  const key = validatePlaylistKey(rawKey, prefix);
+  return { key, prefix: prefix && !prefix.endsWith("/") ? `${prefix}/` : prefix };
+}
+
 function parsePlayParams(searchParams) {
   if (!searchParams.has("key")) throw new InvalidPlayRequestError("A track key is required.");
   if (!searchParams.has("prefix")) throw new InvalidPlayRequestError("A folder prefix is required.");
 
   const rawKey = searchParams.get("key") ?? "";
   const rawPrefix = searchParams.get("prefix") ?? "";
+  const rawPlaylist = searchParams.get("playlist") || "";
   if (rawKey.startsWith("/")) throw new InvalidPlayRequestError("The track key is not a valid object key.");
   // U+FFFD appears when a malformed percent escape is decoded; signing the
   // replacement character would mint a URL for a key the caller never named.
@@ -140,13 +213,12 @@ function parsePlayParams(searchParams) {
   }
   if (!isTrackName(key)) throw new InvalidPlayRequestError("Only MP3 tracks can be played.");
 
-  const parent = key.includes("/") ? key.slice(0, key.lastIndexOf("/") + 1) : "";
-  const folder = prefix && !prefix.endsWith("/") ? `${prefix}/` : prefix;
-  if (parent !== folder) {
+  const playlistKey = rawPlaylist ? validatePlaylistKey(rawPlaylist, prefix) : null;
+  if (!playlistKey && !isDirectChildOf(key, prefix)) {
     throw new InvalidPlayRequestError("That track is not inside the requested folder.");
   }
 
-  return { key };
+  return { key, playlistKey };
 }
 
 /**
@@ -162,8 +234,64 @@ function logFailure(error) {
   console.error("audio-browser request failed:", JSON.stringify(details));
 }
 
-async function renderPlayUrl({ env, url, getPresigner, now }) {
-  const { key } = parsePlayParams(url.searchParams);
+/** One read/decode/resolve path, shared by the page, the API and summaries. */
+async function loadPlaylist(adapter, playlistKey, budget) {
+  const object = await adapter.readPlaylistObject(playlistKey, budget);
+  if (!object.exists) return { object, playlist: null };
+  const playlist = resolvePlaylist({
+    playlistKey,
+    text: decodePlaylistBytes(object.bytes),
+    fallbackName: displayTitle(playlistKey.split("/").pop()),
+  });
+  return { object, playlist };
+}
+
+/** Reads and resolves one playlist for callers that require it to exist. */
+async function readPlaylist(adapter, playlistKey, budget) {
+  const { playlist } = await loadPlaylist(adapter, playlistKey, budget);
+  if (!playlist) throw new PlaylistReadError("That playlist is no longer available.");
+  return { playlist };
+}
+
+/** Maps a playlist read/parse failure to the JSON API's 400 shape. */
+function playlistFailure(error) {
+  if (
+    error instanceof PlaylistError ||
+    error instanceof PlaylistEncodingError ||
+    error instanceof PlaylistReadError ||
+    error instanceof PlaylistTooLargeError
+  ) {
+    return new InvalidPlayRequestError(error.message || "That playlist could not be read.");
+  }
+  const status = error?.$metadata?.httpStatusCode;
+  if (status === 403 || status === 401) return new InvalidPlayRequestError("That playlist is not accessible.");
+  if (status === 404) return new InvalidPlayRequestError("That playlist is no longer available.");
+  return null;
+}
+
+async function renderPlayUrl({ env, url, getAdapter, getPresigner, now }) {
+  const { key, playlistKey } = parsePlayParams(url.searchParams);
+
+  // A playlist entry is authorized by exact membership, read again server-side.
+  // The caller cannot name a different base folder: the playlist's own parent
+  // is the only base the resolver uses.
+  if (playlistKey) {
+    try {
+      const { playlist } = await readPlaylist(
+        getAdapter(),
+        playlistKey,
+        new SubrequestBudget(MAX_SUBREQUESTS_PER_INVOCATION),
+      );
+      if (!playlist.valid.some((entry) => entry.key === key)) {
+        throw new InvalidPlayRequestError("That track is not an entry in this playlist.");
+      }
+    } catch (error) {
+      if (error instanceof InvalidPlayRequestError) throw error;
+      const failure = playlistFailure(error);
+      throw failure || error;
+    }
+  }
+
   const ttl = parsePresignTtl(env.PRESIGN_TTL_SECONDS);
   const signedUrl = await getPresigner().presignGet(key, { expiresIn: ttl, responseContentType: "audio/mpeg" });
 
@@ -284,6 +412,13 @@ async function authorize(request, env, authenticateCaller) {
   };
 }
 
+function playlistCountLabel(playlist) {
+  if (playlist.sourceCount === 0) return "Empty playlist";
+  if (playlist.valid.length === 0) return "No playable entries";
+  const base = `${playlist.valid.length} ${playlist.valid.length === 1 ? "entry" : "entries"}`;
+  return playlist.invalid.length ? `${base} · ${playlist.invalid.length} not playable` : base;
+}
+
 async function renderBrowse({ env, url, getAdapter }) {
   const pageSize = parsePageSize(env.PAGE_SIZE);
   const params = parseBrowseParams(url.searchParams, { pageSize });
@@ -300,6 +435,34 @@ async function renderBrowse({ env, url, getAdapter }) {
     pageSize,
     budget,
   });
+
+  // Entry counts are resolved from the playlist text, not by checking each
+  // object. At most MAX_PLAYLIST_SUMMARIES playlists are read per page; the
+  // rest say so, and a failed read never fails the folder page.
+  const playlists = [];
+  let playlistCountsComplete = true;
+  for (let index = 0; index < page.playlists.length; index += 1) {
+    const file = page.playlists[index];
+    const href = playlistHref(file.key, { prefix: params.prefix });
+    if (index >= MAX_PLAYLIST_SUMMARIES) {
+      playlists.push({ name: displayTitle(file.name), fileName: file.name, href, countLabel: "Entry count unavailable" });
+      continue;
+    }
+    try {
+      const { playlist } = await readPlaylist(adapter, file.key, budget);
+      playlists.push({ name: playlist.name, fileName: file.name, href, countLabel: playlistCountLabel(playlist) });
+    } catch {
+      playlists.push({ name: displayTitle(file.name), fileName: file.name, href, countLabel: "Entry count unavailable" });
+      playlistCountsComplete = false;
+    }
+  }
+  const playlistCountsNote = !playlistCountsComplete
+    ? playlists.length > MAX_PLAYLIST_SUMMARIES
+      ? `Entry counts are unavailable for some playlists; only the first ${MAX_PLAYLIST_SUMMARIES} were read. Open the others to see their entries.`
+      : "Entry counts are unavailable for some playlists; open them to see their entries."
+    : playlists.length > MAX_PLAYLIST_SUMMARIES
+      ? `Entry counts are loaded for the first ${MAX_PLAYLIST_SUMMARIES} playlists on this page; open the others to see their entries.`
+      : "";
 
   const tracks = sortTracks(page.tracks, params.sort, params.order).map((file) => ({
     title: displayTitle(file.name),
@@ -336,15 +499,19 @@ async function renderBrowse({ env, url, getAdapter }) {
       q: params.q,
     }),
     folders: page.folders.map((folder) => ({ name: folder.name, href: browseHref({ prefix: folder.prefix }) })),
+    playlists,
+    playlistCountsNote,
     tracks,
     playPrefix: params.prefix,
-    emptyMessage: page.filtered
-      ? "No MP3 tracks matched this filter in the objects examined."
-      : page.folders.length
-        ? null
-        : params.prefix
-          ? "No MP3 tracks in this folder."
-          : "This bucket is empty.",
+    emptyMessage: page.playlists.length
+      ? null
+      : page.filtered
+        ? "No MP3 tracks matched this filter in the objects examined."
+        : page.folders.length
+          ? null
+          : params.prefix
+            ? "No MP3 tracks in this folder."
+            : "This bucket is empty.",
     nextHref:
       page.hasMore && page.nextCursor
         ? browseHref({
@@ -498,6 +665,104 @@ async function renderTrack({ env, url, getAdapter, getPresigner, now }) {
   return { html, status: head.inaccessible ? 403 : 200 };
 }
 
+async function renderPlaylist({ url, getAdapter }) {
+  let params;
+  try {
+    params = parsePlaylistPageParams(url.searchParams);
+  } catch (error) {
+    if (error instanceof InvalidPlayRequestError) {
+      return renderErrorPage({
+        status: 400,
+        title: "Invalid playlist request",
+        message: error.message,
+        hint: "Playlist keys and prefixes are validated before any storage call.",
+      });
+    }
+    throw error;
+  }
+
+  const backHref = browseHref({ prefix: params.prefix });
+  const adapter = getAdapter();
+  const budget = new SubrequestBudget(MAX_SUBREQUESTS_PER_INVOCATION);
+
+  let loaded;
+  try {
+    loaded = await loadPlaylist(adapter, params.key, budget);
+  } catch (error) {
+    const status = error?.$metadata?.httpStatusCode;
+    if (status === 403 || status === 401) {
+      return renderErrorPage({
+        status: 403,
+        title: "This playlist is not accessible",
+        message: "S3 denied the request for this playlist with the configured credentials.",
+        backHref,
+        backLabel: "Back to the folder",
+      });
+    }
+    if (error instanceof PlaylistTooLargeError) {
+      return renderErrorPage({
+        status: 413,
+        title: "This playlist is too large",
+        message: error.message,
+        hint: `The Worker reads at most ${MAX_PLAYLIST_BYTES} bytes of a playlist.`,
+        backHref,
+        backLabel: "Back to the folder",
+      });
+    }
+    if (error instanceof PlaylistReadError || error instanceof PlaylistEncodingError || error instanceof PlaylistError) {
+      return renderErrorPage({
+        status: 400,
+        title: "This playlist could not be read",
+        message: error.message,
+        backHref,
+        backLabel: "Back to the folder",
+      });
+    }
+    throw error;
+  }
+
+  if (!loaded.playlist) {
+    return renderErrorPage({
+      status: 404,
+      title: "Playlist not found",
+      message: "That playlist does not exist in this bucket.",
+      backHref,
+      backLabel: "Back to the folder",
+    });
+  }
+
+  const { playlist, object } = loaded;
+
+  const queue = playlist.valid.map((entry, index) => ({
+    position: index + 1,
+    key: entry.key,
+    title: entry.title,
+    path: entry.path,
+    durationLabel: formatDuration(entry.duration),
+    href: trackHref(entry.key, { prefix: folderOf(entry.key) }),
+  }));
+
+  const html = renderPlaylistPage({
+    title: playlist.name,
+    crumbs: [
+      ...breadcrumbs(params.prefix).map((crumb) => ({ label: crumb.label, href: browseHref({ prefix: crumb.prefix }) })),
+      { label: playlist.name },
+    ],
+    backHref,
+    fileName: params.key.split("/").pop(),
+    fileSizeLabel: formatBytes(object.size),
+    sourceCount: playlist.sourceCount,
+    queuedCount: playlist.valid.length,
+    invalidCount: playlist.invalid.length,
+    queue,
+    invalid: playlist.invalid.map((entry) => ({ path: entry.path, reason: entry.reason })),
+    playlistKey: params.key,
+    playPrefix: params.prefix,
+  });
+
+  return { html, status: 200 };
+}
+
 export function createHandler({
   createAdapter = (env) => new S3Adapter(env),
   authenticate: authenticateCaller = verifyAccessToken,
@@ -532,7 +797,16 @@ export function createHandler({
 
     if (STATIC_ASSETS.has(path)) {
       if (!env.ASSETS) return errorPage({ status: 500, title: "Assets unavailable", message: "Static assets are not bound to this Worker." });
-      return env.ASSETS.fetch(request);
+      const asset = await env.ASSETS.fetch(request);
+      const headers = new Headers(asset.headers);
+      headers.set("Cache-Control", "no-store");
+      headers.set("Referrer-Policy", "no-referrer");
+      headers.set("X-Content-Type-Options", "nosniff");
+      return new Response(request.method === "HEAD" ? null : asset.body, {
+        status: asset.status,
+        statusText: asset.statusText,
+        headers,
+      });
     }
 
     const getAdapter = () => createAdapter(env);
@@ -541,11 +815,18 @@ export function createHandler({
     if (path === "/api/play") {
       if (request.method !== "GET") return json({ error: "Use GET." }, 405, { Allow: "GET" });
       try {
-        return await renderPlayUrl({ env, url, getPresigner, now });
+        return await renderPlayUrl({ env, url, getAdapter, getPresigner, now });
       } catch (error) {
         if (error instanceof InvalidPlayRequestError) return json({ error: error.message }, 400, { "Referrer-Policy": "no-referrer" });
+        if (error instanceof BudgetExhaustedError) return json({ error: "The request needed too many storage calls." }, 503);
+        if (error instanceof MissingStorageConfigError) return json({ error: "Object storage is not configured." }, 503);
         throw error;
       }
+    }
+
+    if (path === "/playlist") {
+      const rendered = await renderPlaylist({ url, getAdapter });
+      return htmlResponse(rendered.html, rendered.status);
     }
 
     if (path === "/track") {

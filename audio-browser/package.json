@@ -14,7 +14,7 @@
     "audit:prod": "npm audit --omit=dev",
     "verify": "npm run check:syntax && npm run test:coverage && npm run check:deploy",
     "dev": "wrangler dev --local --config wrangler.dev.jsonc",
-    "deploy": "wrangler deploy"
+    "deploy": "wrangler deploy --keep-vars"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1127.0"

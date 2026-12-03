@@ -1,7 +1,9 @@
 // Shared test fixtures: an in-memory S3 with S3-like delimiter/keyset semantics,
-// a fake presigner, a Worker environment, and audio objects.
+// a fake presigner, a Worker environment, and audio/playlist objects.
 //
 // Nothing here talks to AWS or Cloudflare.
+
+import { MAX_PLAYLIST_BYTES, PlaylistTooLargeError } from "../src/s3.mjs";
 
 export const BUCKET = "audio-browser-test";
 
@@ -62,6 +64,15 @@ export function audioObject(key, options = {}) {
     etag: options.etag ?? '"etag-audio"',
     userMetadata: options.userMetadata ?? {},
     denied: options.denied ?? false,
+  };
+}
+
+/** A `.m3u` object. `bytes` lets a test supply intentionally invalid UTF-8. */
+export function playlistObject(key, text, options = {}) {
+  return {
+    ...audioObject(key, { contentType: "audio/x-mpegurl", size: options.size, ...options }),
+    text,
+    textBytes: options.bytes ?? null,
   };
 }
 
@@ -142,6 +153,24 @@ export function createMemoryS3({ objects = [], calls = [] } = {}) {
         etag: object.etag ?? '"etag-test"',
         modified: object.modified ?? null,
         userMetadata: object.userMetadata ?? {},
+      };
+    },
+
+    async readPlaylistObject(key) {
+      calls.push({ type: "readPlaylistObject", key });
+      const object = byKey.get(key);
+      if (!object) return { exists: false, bucket: BUCKET, key };
+      if (object.denied) throw s3Error("AccessDenied", 403);
+      const bytes = object.textBytes ?? new TextEncoder().encode(object.text ?? "");
+      if (bytes.length > MAX_PLAYLIST_BYTES) throw new PlaylistTooLargeError();
+      return {
+        exists: true,
+        bucket: BUCKET,
+        key,
+        bytes,
+        size: bytes.length,
+        etag: object.etag ?? '"etag-playlist"',
+        modified: object.modified ?? null,
       };
     },
   };

@@ -689,7 +689,7 @@ try {
   check(
     "the page states source, queued and invalid counts separately",
     /18 entries in the file · 14 queued for playback · 4 entries not playable/.test(playlist.html),
-    firstMatch(playlist.html, /\d+ entries in the file[^<]*/) || "no counts",
+    firstMatch(playlist.html, /([0-9]{1,6} entries in the file[^<]{0,200})/) || "no counts",
   );
   check("the queue keeps all 14 valid entries", (playlist.html.match(/data-playlist-entry/g) || []).length === 14, `${(playlist.html.match(/data-playlist-entry/g) || []).length} rows`);
   const queuePositions = [...playlist.html.matchAll(/<span class="track-index" aria-hidden="true">(\d+)<\/span>/g)].map((match) => match[1]);

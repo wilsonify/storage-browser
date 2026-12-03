@@ -173,19 +173,44 @@ ${model.nextHref ? `<a class="next" rel="next" href="${escapeHtml(model.nextHref
 </nav>`;
 }
 
+function playlistSection(model) {
+  if (!model.playlists?.length) return "";
+  const rows = model.playlists
+    .map(
+      (playlist) => `<li class="playlist-row">
+<div class="playlist-text">
+<a class="playlist-name" href="${escapeHtml(playlist.href)}">${escapeHtml(playlist.name)}</a>
+<span class="playlist-meta">${escapeHtml(playlist.fileName)} · ${escapeHtml(playlist.countLabel)}</span>
+</div>
+<a class="button playlist-open" href="${escapeHtml(playlist.href)}">Open playlist</a>
+</li>`,
+    )
+    .join("");
+  return `<section class="browse-section" aria-labelledby="playlists-heading">
+<h2 class="section-label" id="playlists-heading">Playlists</h2>
+<ul class="playlists">${rows}</ul>
+${model.playlistCountsNote ? `<p class="playlist-note muted small">${escapeHtml(model.playlistCountsNote)}</p>` : ""}
+</section>`;
+}
+
 function nowPlayingBar(model) {
   // Shown by player.js only when the last row on this page is selected and a
   // later page exists, so list playback never dead-ends silently.
   const continueLink = model.nextHref
     ? `<a class="now-playing-continue" id="now-playing-continue" href="${escapeHtml(model.nextHref)}" hidden>Continue to the next page</a>`
     : "";
+  const playlistKey = model.playlistKey ? ` data-playlist-key="${escapeHtml(model.playlistKey)}"` : "";
+  const titleContent = model.playlistKey
+    ? `<span class="now-playing-name" id="now-playing-name"></span><span class="now-playing-position" id="now-playing-position"></span>`
+    : "";
+  const titleClass = model.playlistKey ? "now-playing-title now-playing-title-playlist" : "now-playing-title";
 
-  return `<section class="now-playing" id="now-playing" aria-label="Now playing" data-play-prefix="${escapeHtml(model.playPrefix)}" hidden>
+  return `<section class="now-playing" id="now-playing" aria-label="Now playing" data-play-prefix="${escapeHtml(model.playPrefix)}"${playlistKey} hidden>
 <div class="now-playing-head">
-<p class="now-playing-title" id="now-playing-title" role="status" aria-live="polite" aria-atomic="true"></p>
+<p class="${titleClass}" id="now-playing-title" role="status" aria-live="polite" aria-atomic="true">${titleContent}</p>
 <p class="now-playing-error" id="now-playing-error" role="status" hidden></p>
 </div>
-<audio class="now-playing-audio" id="list-player" controls preload="metadata" aria-label="Track player"></audio>
+<audio class="now-playing-audio" id="list-player" controls preload="metadata" aria-label="${model.playlistKey ? "Playlist player" : "Track player"}"></audio>
 <div class="now-playing-controls">
 <button type="button" class="now-playing-step" data-player-prev disabled>Previous</button>
 <button type="button" class="now-playing-step" data-player-next disabled>Next</button>
@@ -201,6 +226,7 @@ export function renderBrowsePage(model) {
 ${toolbar(model.toolbar)}
 <p class="notice" role="status">${escapeHtml(model.notice)}</p>
 ${folderSection(model)}
+${playlistSection(model)}
 ${trackSection(model)}
 ${pager(model)}
 </main>
@@ -278,13 +304,81 @@ ${objectSection}
   return layout({ title: model.title, body });
 }
 
-export function renderErrorPage({ status, title, message, hint = "" }) {
+function playlistQueueRow(entry) {
+  const meta = entry.durationLabel ? `${entry.path} · ${entry.durationLabel}` : entry.path;
+  return `<li class="track-row" data-playlist-entry>
+<button class="track-play" type="button" hidden aria-pressed="false" aria-label="Play ${escapeHtml(entry.title)}" data-play-key="${escapeHtml(entry.key)}"><span class="track-play-glyph" aria-hidden="true">▶</span></button>
+<span class="track-index" aria-hidden="true">${entry.position}</span>
+<a class="track" href="${escapeHtml(entry.href)}">
+<span class="track-text">
+<span class="track-title" title="${escapeHtml(entry.path)}">${escapeHtml(entry.title)}</span>
+<span class="track-meta">${escapeHtml(meta)}</span>
+</span>
+</a></li>`;
+}
+
+function playlistInvalidSection(entries) {
+  if (!entries.length) return "";
+  const items = entries
+    .map((entry) => `<li><code>${escapeHtml(entry.path)}</code> — ${escapeHtml(entry.reason)}</li>`)
+    .join("");
+  return `<details class="panel disclosure playlist-invalid">
+<summary>${entries.length} ${entries.length === 1 ? "entry" : "entries"} not playable</summary>
+<ul>${items}</ul>
+</details>`;
+}
+
+export function renderPlaylistPage(model) {
+  const counts = [
+    `${model.sourceCount} ${model.sourceCount === 1 ? "entry" : "entries"} in the file`,
+    `${model.queuedCount} queued for playback`,
+    `${model.invalidCount} ${model.invalidCount === 1 ? "entry" : "entries"} not playable`,
+  ];
+
+  const queue = model.queue.length
+    ? `<section class="browse-section" aria-labelledby="queue-heading">
+<h2 class="section-label" id="queue-heading">Queue</h2>
+<ol class="tracks playlist-queue">${model.queue.map(playlistQueueRow).join("")}</ol>
+</section>`
+    : "";
+
+  const empty =
+    model.sourceCount === 0
+      ? `<div class="empty"><p>This playlist has no entries.</p></div>`
+      : model.queue.length === 0
+        ? `<div class="empty"><p>No entry in this playlist can be played.</p></div>`
+        : "";
+
+  const playAll = model.queue.length
+    ? `<button class="button-primary" type="button" data-play-playlist aria-controls="now-playing" hidden>Play playlist</button>`
+    : "";
+
+  const body = `${header(model.crumbs)}
+<main class="playlist-page" id="main">
+<h1 class="page-title">${escapeHtml(model.title)}</h1>
+<p class="playlist-file muted small">Playlist: ${escapeHtml(model.fileName)}${model.fileSizeLabel ? ` · ${escapeHtml(model.fileSizeLabel)}` : ""}</p>
+<p class="playlist-counts">${escapeHtml(counts.join(" · "))}</p>
+<p class="notice">Entries play in the order listed in the file. Playback is tied to this page; opening another page stops it. Queued entries are resolved from the file, and S3 is asked for each object only when it plays, so a missing object fails at that point rather than before.</p>
+<div class="playlist-actions">
+${playAll}
+<a class="track-back" href="${escapeHtml(model.backHref)}">Back to the folder</a>
+</div>
+${queue}
+${empty}
+${playlistInvalidSection(model.invalid)}
+</main>
+${model.queue.length ? nowPlayingBar({ playPrefix: model.playPrefix, playlistKey: model.playlistKey }) : ""}`;
+
+  return layout({ title: model.title, body });
+}
+
+export function renderErrorPage({ status, title, message, hint = "", backHref = "/browse", backLabel = "Back to the tracks" }) {
   const body = `${header([{ label: "All tracks", href: "/browse" }])}
 <main id="main">
 <h1 class="page-title">${escapeHtml(title)}</h1>
 <p class="notice error">${escapeHtml(message)}</p>
 ${hint ? `<p class="muted">${escapeHtml(hint)}</p>` : ""}
-<p class="error-back"><a class="button" href="/browse">Back to the tracks</a></p>
+<p class="error-back"><a class="button" href="${escapeHtml(backHref)}">${escapeHtml(backLabel)}</a></p>
 </main>`;
   return { html: layout({ title, body }), status };
 }

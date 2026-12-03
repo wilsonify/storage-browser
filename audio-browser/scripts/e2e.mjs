@@ -54,7 +54,7 @@ function fixtures() {
     etagCounter += 1;
     objects.push({
       key,
-      bytes: mp3Bytes(size, etagCounter),
+      bytes: options.bytes ?? mp3Bytes(size, etagCounter),
       contentType: options.contentType ?? "audio/mpeg",
       modified: options.modified ?? Date.parse("2024-05-01T10:00:00.000Z"),
       userMetadata: options.userMetadata ?? {},
@@ -76,6 +76,52 @@ function fixtures() {
 
   add("misc/secret.mp3", 700, { denied: true });
   add("misc/not-a-track.wav", 300, { contentType: "audio/wav" });
+
+  // A reference-shaped playlist: 14 valid nested entries (one duplicate), one
+  // missing object, and each unsupported shape in a separate invalid entry.
+  const playlistLines = ["#EXTM3U", "#PLAYLIST: E2E Greatest Hits"];
+  for (let index = 1; index <= 13; index += 1) {
+    const name = String(index).padStart(2, "0");
+    playlistLines.push(`#EXTINF:${60 + index},Entry ${name}`);
+    playlistLines.push(`${name} - Disc/${name} - Song.mp3`);
+    if (index <= 12) {
+      add(`albums/gamma/${name} - Disc/${name} - Song.mp3`, 2048);
+    }
+  }
+  playlistLines.push("01 - Disc/01 - Song.mp3");
+  playlistLines.push("notes.wav");
+  playlistLines.push("https://example.com/a.mp3");
+  playlistLines.push("/absolute.mp3");
+  playlistLines.push("../escape.mp3");
+  add("albums/gamma/list.m3u", 0, {
+    bytes: Buffer.from(`${playlistLines.join("\r\n")}\r\n`, "utf8"),
+    contentType: "audio/x-mpegurl",
+  });
+
+  // Playlists that must be refused whole, not half-parsed.
+  add("albums/broken/hls.m3u", 0, {
+    bytes: Buffer.from("#EXTM3U\n#EXT-X-VERSION:3\n01.mp3\n", "utf8"),
+    contentType: "audio/x-mpegurl",
+  });
+  add("albums/broken/big.m3u", 0, {
+    bytes: new Uint8Array(65536 + 1).fill(0x61),
+    contentType: "audio/x-mpegurl",
+  });
+  add("albums/broken/utf8.m3u", 0, {
+    bytes: new Uint8Array([0xff, 0xfe]),
+    contentType: "audio/x-mpegurl",
+  });
+  add("albums/empty/list.m3u", 0, {
+    bytes: Buffer.alloc(0),
+    contentType: "audio/x-mpegurl",
+  });
+
+  // A literal percent is a key character, never an escape to decode.
+  add("albums/percent/list.m3u", 0, {
+    bytes: Buffer.from("#EXTM3U\n100% Pure.mp3\n", "utf8"),
+    contentType: "audio/x-mpegurl",
+  });
+  add("albums/percent/100% Pure.mp3", 2048);
 
   // 1,200 non-MP3 objects so a filtered request hits the documented five-page /
   // 1,000-object scan bound. The only match sorts after the bound.
@@ -233,7 +279,7 @@ async function checkUnconfiguredEntry(prodPort) {
   writeFileSync(CONFIG_PATH, `${JSON.stringify(prodConfig, null, 2)}\n`);
 
   const prodLog = openSync(join(LOG_DIR, "wrangler-unconfigured.log"), "w");
-  const before = mock.stats.list;
+  const before = { list: mock.stats.list, get: mock.stats.get, head: mock.stats.head };
   const child = spawn(
     process.execPath,
     [
@@ -255,12 +301,18 @@ async function checkUnconfiguredEntry(prodPort) {
     const browse = await fetch(`${prodBase}/browse`, { redirect: "manual" });
     const body = await browse.text();
     const play = await fetch(`${prodBase}/api/play?key=albums%2Falpha%2F01-intro.mp3&prefix=albums%2Falpha%2F`, { redirect: "manual" });
+    const playlist = await fetch(`${prodBase}/playlist?key=albums%2Fgamma%2Flist.m3u&prefix=albums%2Fgamma%2F`, { redirect: "manual" });
 
     console.log("\nunconfigured production entry");
     check("production without Access settings fails closed with 503", browse.status === 503, `status ${browse.status}`);
     check("the 503 says the deployment is not configured", /Authentication is not configured/.test(body));
     check("an unconfigured playback API fails closed too", play.status === 503, `status ${play.status}`);
-    check("an unconfigured deployment never reaches storage", mock.stats.list === before, `list calls went from ${before} to ${mock.stats.list}`);
+    check("an unconfigured playlist page fails closed too", playlist.status === 503, `status ${playlist.status}`);
+    check(
+      "an unconfigured deployment never reaches storage",
+      mock.stats.list === before.list && mock.stats.get === before.get && mock.stats.head === before.head,
+      JSON.stringify({ before, after: { list: mock.stats.list, get: mock.stats.get, head: mock.stats.head } }),
+    );
   } finally {
     await stopChild(child);
   }
@@ -282,7 +334,7 @@ async function checkProductionEntry(prodPort) {
   writeFileSync(CONFIG_PATH, `${JSON.stringify(prodConfig, null, 2)}\n`);
 
   const prodLog = openSync(join(LOG_DIR, "wrangler-production.log"), "w");
-  const before = mock.stats.list;
+  const before = { list: mock.stats.list, get: mock.stats.get, head: mock.stats.head };
   const child = spawn(
     process.execPath,
     [
@@ -306,10 +358,12 @@ async function checkProductionEntry(prodPort) {
     const body = await browse.text();
     const asset = await fetch(`${prodBase}/styles.css`, { redirect: "manual" });
     const play = await fetch(`${prodBase}/api/play?key=albums%2Falpha%2F01-intro.mp3&prefix=albums%2Falpha%2F`, { redirect: "manual" });
+    const playlist = await fetch(`${prodBase}/playlist?key=albums%2Fgamma%2Flist.m3u&prefix=albums%2Fgamma%2F`, { redirect: "manual" });
 
     console.log("\nproduction entry");
     check("production /api/health stays public", health.status === 200, `status ${health.status}`);
     check("production playback API requires a token", play.status === 401, `status ${play.status}`);
+    check("production playlist page requires a token", playlist.status === 401, `status ${playlist.status}`);
     check(
       "production /browse without a token is 401",
       browse.status === 401 && browse.headers.get("www-authenticate") === "Bearer",
@@ -319,8 +373,8 @@ async function checkProductionEntry(prodPort) {
     check("production static assets are gated too", asset.status === 401, `status ${asset.status}`);
     check(
       "production touches no storage before authentication",
-      mock.stats.list === before,
-      `list calls went from ${before} to ${mock.stats.list}`,
+      mock.stats.list === before.list && mock.stats.get === before.get && mock.stats.head === before.head,
+      JSON.stringify({ before, after: { list: mock.stats.list, get: mock.stats.get, head: mock.stats.head } }),
     );
   } finally {
     await stopChild(child);
@@ -601,6 +655,180 @@ try {
   const apiHead = await fetch(`${base}/api/play?key=albums%2Falpha%2F01-intro.mp3&prefix=albums%2Falpha%2F`, { method: "HEAD" });
   check("the playback API refuses HEAD", apiHead.status === 405 && apiHead.headers.get("allow") === "GET", `${apiHead.status} allow=${apiHead.headers.get("allow")}`);
 
+  /* --- playlists --------------------------------------------------------- */
+  console.log("playlists");
+  const beforePlaylistFolder = statsSnapshot();
+  const gamma = await page("/browse?prefix=albums%2Fgamma%2F");
+  const afterPlaylistFolder = statsSnapshot();
+  check(
+    "a folder can list a playlist beside its subfolders",
+    gamma.status === 200 && /id="playlists-heading">Playlists<\/h2>/.test(gamma.html),
+    `status ${gamma.status}`,
+  );
+  check("the playlist name comes from #PLAYLIST", /E2E Greatest Hits/.test(gamma.html));
+  check(
+    "the summary counts resolved entries, not objects",
+    /list\.m3u · 14 entries · 4 not playable/.test(gamma.html),
+    firstMatch(gamma.html, /list\.m3u · [^<]*/) || "no count",
+  );
+  check(
+    "the playlist link keeps the folder it was validated against",
+    /href="\/playlist\?key=albums%2Fgamma%2Flist\.m3u&amp;prefix=albums%2Fgamma%2F"/.test(gamma.html),
+  );
+  check("a playlist summary signs no URL", !/X-Amz-Signature/.test(gamma.html));
+  check(
+    "a playlist count costs one small read and no HEAD",
+    afterPlaylistFolder.get - beforePlaylistFolder.get === 1 && afterPlaylistFolder.head === beforePlaylistFolder.head,
+    `get +${afterPlaylistFolder.get - beforePlaylistFolder.get}, head +${afterPlaylistFolder.head - beforePlaylistFolder.head}`,
+  );
+
+  const beforePlaylist = statsSnapshot();
+  const playlist = await page("/playlist?key=albums%2Fgamma%2Flist.m3u&prefix=albums%2Fgamma%2F");
+  const afterPlaylist = statsSnapshot();
+  check("the playlist page returns 200", playlist.status === 200, `status ${playlist.status}`);
+  check(
+    "the page states source, queued and invalid counts separately",
+    /18 entries in the file · 14 queued for playback · 4 entries not playable/.test(playlist.html),
+    firstMatch(playlist.html, /\d+ entries in the file[^<]*/) || "no counts",
+  );
+  check("the queue keeps all 14 valid entries", (playlist.html.match(/data-playlist-entry/g) || []).length === 14, `${(playlist.html.match(/data-playlist-entry/g) || []).length} rows`);
+  const queuePositions = [...playlist.html.matchAll(/<span class="track-index" aria-hidden="true">(\d+)<\/span>/g)].map((match) => match[1]);
+  check("the queue numbers every position", queuePositions.length === 14 && queuePositions[0] === "1" && queuePositions[13] === "14", queuePositions.join(","));
+  check(
+    "the queue preserves file order and a duplicate",
+    playlist.html.indexOf('data-play-key="albums/gamma/01 - Disc/01 - Song.mp3"') <
+      playlist.html.indexOf('data-play-key="albums/gamma/02 - Disc/02 - Song.mp3"') &&
+      (playlist.html.match(/data-play-key="albums\/gamma\/01 - Disc\/01 - Song\.mp3"/g) || []).length === 2,
+    "the duplicate entry or the order is missing",
+  );
+  check("an entry whose object is missing stays queued", /data-play-key="albums\/gamma\/13 - Disc\/13 - Song\.mp3"/.test(playlist.html));
+  check(
+    "invalid entries are separate from the queue",
+    /notes\.wav/.test(playlist.html) &&
+      /https:\/\/example\.com\/a\.mp3/.test(playlist.html) &&
+      /\/absolute\.mp3/.test(playlist.html) &&
+      /\.\.\/escape\.mp3/.test(playlist.html),
+    "an invalid entry is missing from the disclosure",
+  );
+  check("the playlist bar carries its key and folder", /data-playlist-key="albums\/gamma\/list\.m3u"/.test(playlist.html) && /data-play-prefix="albums\/gamma\/"/.test(playlist.html));
+  check(
+    "Play playlist is a hidden enhancement, not the only path",
+    /<button class="button-primary" type="button" data-play-playlist aria-controls="now-playing" hidden>Play playlist<\/button>/.test(playlist.html),
+  );
+  check(
+    "the queue rows remain track links",
+    /href="\/track\?key=albums%2Fgamma%2F01\+-\+Disc%2F01\+-\+Song\.mp3/.test(playlist.html),
+    "a queue row lost its no-JS link",
+  );
+  check(
+    "the playlist page has one audio element and no signed URL",
+    (playlist.html.match(/<audio/g) || []).length === 1 && !/X-Amz-Signature/.test(playlist.html),
+  );
+  check(
+    "a playlist page costs one read and no HEAD",
+    afterPlaylist.get - beforePlaylist.get === 1 &&
+      afterPlaylist.head === beforePlaylist.head &&
+      afterPlaylist.list === beforePlaylist.list,
+    `get +${afterPlaylist.get - beforePlaylist.get}, head +${afterPlaylist.head - beforePlaylist.head}, list +${afterPlaylist.list - beforePlaylist.list}`,
+  );
+
+  const nestedTrack = await page(
+    "/track?key=albums%2Fgamma%2F01+-+Disc%2F01+-+Song.mp3&prefix=albums%2Fgamma%2F01+-+Disc%2F",
+  );
+  check("a nested queue entry has its own track page", nestedTrack.status === 200 && /<audio class="player"/.test(nestedTrack.html), `status ${nestedTrack.status}`);
+  check("the nested track page positions it in its own folder", /Track 1 of 1 on this page/.test(nestedTrack.html), firstMatch(nestedTrack.html, /Track \d+ of \d+ on this page/) || "no position");
+
+  const nestedKey = "albums/gamma/01 - Disc/01 - Song.mp3";
+  const playlistKey = "albums/gamma/list.m3u";
+  const beforePlaylistApi = statsSnapshot();
+  const playlistApi = await fetch(`${base}/api/play?${new URLSearchParams({ key: nestedKey, prefix: "albums/gamma/", playlist: playlistKey })}`);
+  const playlistApiBody = playlistApi.status === 200 ? await playlistApi.json() : {};
+  const afterPlaylistApi = statsSnapshot();
+  check(
+    "playlist mode signs a nested entry",
+    playlistApi.status === 200 && typeof playlistApiBody.url === "string" && playlistApiBody.url.includes("X-Amz-Signature="),
+    `status ${playlistApi.status}`,
+  );
+  check(
+    "playlist mode reads the playlist once and does no HEAD",
+    afterPlaylistApi.get - beforePlaylistApi.get === 1 &&
+      afterPlaylistApi.head === beforePlaylistApi.head &&
+      afterPlaylistApi.list === beforePlaylistApi.list,
+    `get +${afterPlaylistApi.get - beforePlaylistApi.get}, head +${afterPlaylistApi.head - beforePlaylistApi.head}, list +${afterPlaylistApi.list - beforePlaylistApi.list}`,
+  );
+  const nestedRange = await fetch(playlistApiBody.url || "about:blank", { headers: { Range: "bytes=0-1023" } });
+  check(
+    "the signed nested entry streams a range",
+    nestedRange.status === 206 && nestedRange.headers.get("content-range") === "bytes 0-1023/2048",
+    `${nestedRange.status} ${nestedRange.headers.get("content-range")}`,
+  );
+
+  const missingEntry = "albums/gamma/13 - Disc/13 - Song.mp3";
+  const missingEntryApi = await fetch(`${base}/api/play?${new URLSearchParams({ key: missingEntry, prefix: "albums/gamma/", playlist: playlistKey })}`);
+  const missingEntryBody = missingEntryApi.status === 200 ? await missingEntryApi.json() : {};
+  check("a missing entry still gets a signed URL", missingEntryApi.status === 200 && typeof missingEntryBody.url === "string", `status ${missingEntryApi.status}`);
+  const missingEntryFetch = await fetch(missingEntryBody.url || "about:blank", { headers: { Range: "bytes=0-" } });
+  check("the missing entry's URL is a storage 404", missingEntryFetch.status === 404, `status ${missingEntryFetch.status}`);
+
+  const nextEntryApi = await fetch(`${base}/api/play?${new URLSearchParams({ key: nestedKey, prefix: "albums/gamma/", playlist: playlistKey })}`);
+  const nextEntryBody = nextEntryApi.status === 200 ? await nextEntryApi.json() : {};
+  const nextEntryRange = await fetch(nextEntryBody.url || "about:blank", { headers: { Range: "bytes=0-1023" } });
+  check("the next entry still streams after the missing one", nextEntryRange.status === 206, `status ${nextEntryRange.status}`);
+
+  const beforeMembership = statsSnapshot();
+  const notMember = await fetch(`${base}/api/play?${new URLSearchParams({ key: "albums/alpha/01-intro.mp3", prefix: "albums/gamma/", playlist: playlistKey })}`);
+  const notMemberBody = notMember.status === 400 ? await notMember.json() : {};
+  const afterMembership = statsSnapshot();
+  check(
+    "a track outside the playlist is refused with JSON 400",
+    notMember.status === 400 && /not an entry in this playlist/.test(notMemberBody.error || ""),
+    `${notMember.status} ${JSON.stringify(notMemberBody)}`,
+  );
+  check(
+    "a refused membership reads the playlist but signs nothing",
+    afterMembership.get - beforeMembership.get === 1 &&
+      afterMembership.head === beforeMembership.head &&
+      afterMembership.list === beforeMembership.list,
+    `get +${afterMembership.get - beforeMembership.get}, head +${afterMembership.head - beforeMembership.head}, list +${afterMembership.list - beforeMembership.list}`,
+  );
+
+  const hlsPage = await page("/playlist?key=albums%2Fbroken%2Fhls.m3u&prefix=albums%2Fbroken%2F");
+  check("an HLS playlist is refused as a whole", hlsPage.status === 400 && /HLS/.test(hlsPage.html), `status ${hlsPage.status}`);
+  const bigPage = await page("/playlist?key=albums%2Fbroken%2Fbig.m3u&prefix=albums%2Fbroken%2F");
+  check("an oversized playlist is refused", bigPage.status === 413 && /too large/.test(bigPage.html), `status ${bigPage.status}`);
+  const utf8Page = await page("/playlist?key=albums%2Fbroken%2Futf8.m3u&prefix=albums%2Fbroken%2F");
+  check("invalid UTF-8 is refused", utf8Page.status === 400 && /UTF-8/.test(utf8Page.html), `status ${utf8Page.status}`);
+
+  const emptyPage = await page("/playlist?key=albums%2Fempty%2Flist.m3u&prefix=albums%2Fempty%2F");
+  check(
+    "a zero-byte playlist is an empty page, not a 500",
+    emptyPage.status === 200 && /This playlist has no entries\./.test(emptyPage.html),
+    `status ${emptyPage.status}`,
+  );
+  const emptyFolder = await page("/browse?prefix=albums%2Fempty%2F");
+  check(
+    "a zero-byte playlist shows an empty count in its folder",
+    emptyFolder.status === 200 && /Empty playlist/.test(emptyFolder.html),
+    `status ${emptyFolder.status}`,
+  );
+
+  const percentPage = await page("/playlist?key=albums%2Fpercent%2Flist.m3u&prefix=albums%2Fpercent%2F");
+  check(
+    "a literal percent survives into the queue",
+    percentPage.status === 200 && /data-play-key="albums\/percent\/100% Pure\.mp3"/.test(percentPage.html),
+    `status ${percentPage.status}`,
+  );
+  const percentApi = await fetch(`${base}/api/play?${new URLSearchParams({ key: "albums/percent/100% Pure.mp3", prefix: "albums/percent/", playlist: "albums/percent/list.m3u" })}`);
+  const percentBody = percentApi.status === 200 ? await percentApi.json() : {};
+  const percentRange = percentBody.url
+    ? await fetch(percentBody.url, { headers: { Range: "bytes=0-1023" } })
+    : { status: 0, headers: new Headers() };
+  check(
+    "the literal percent reaches S3 as a key, not an escape",
+    percentApi.status === 200 && percentRange.status === 206 && percentRange.headers.get("content-range") === "bytes 0-1023/2048",
+    `${percentApi.status} ${percentRange.status} ${percentRange.headers.get("content-range")}`,
+  );
+
   /* --- the page is styled and scripted ---------------------------------- */
   console.log("assets");
   const css = await fetch(`${base}/styles.css`);
@@ -609,6 +837,13 @@ try {
   const scriptBody = await script.text();
   const stateModule = await fetch(`${base}/player-state.mjs`);
   const stateBody = await stateModule.text();
+  const assetSecurity = [css, script, stateModule].every(
+    (response) =>
+      response.headers.get("cache-control") === "no-store" &&
+      response.headers.get("referrer-policy") === "no-referrer" &&
+      response.headers.get("x-content-type-options") === "nosniff",
+  );
+  check("static assets carry no-store, no-referrer and nosniff", assetSecurity, "one or more assets missed a header");
   check("the stylesheet is served as CSS", css.status === 200 && /^text\/css/.test(css.headers.get("content-type") || ""), `${css.status} ${css.headers.get("content-type")}`);
   check("the stylesheet is a real stylesheet", cssBody.includes("--paper") && cssBody.length > 2000, `${cssBody.length} bytes`);
   check("the player script is served as JavaScript", script.status === 200 && /javascript/.test(script.headers.get("content-type") || ""), `${script.status} ${script.headers.get("content-type")}`);
@@ -656,7 +891,34 @@ try {
   /* --- overall health ---------------------------------------------------- */
   const serverErrors = statuses.filter((entry) => entry.status >= 500);
   check("no request returned a 5xx", serverErrors.length === 0, JSON.stringify(serverErrors));
-  const bodies = [root, albums, alpha, page1, page2, page3, sorted, filtered, filteredPage1, bounded, unfilteredScan, intro, theme, boundary, middle, denied, missing, nonAudio].filter(Boolean);
+  const bodies = [
+    root,
+    albums,
+    alpha,
+    page1,
+    page2,
+    page3,
+    sorted,
+    filtered,
+    filteredPage1,
+    bounded,
+    unfilteredScan,
+    intro,
+    theme,
+    boundary,
+    middle,
+    denied,
+    missing,
+    nonAudio,
+    gamma,
+    playlist,
+    hlsPage,
+    bigPage,
+    utf8Page,
+    emptyPage,
+    emptyFolder,
+    percentPage,
+  ].filter(Boolean);
   if (filteredPage2) bodies.push(filteredPage2);
   if (boundaryNext) bodies.push(boundaryNext);
   check("no page leaked an internal error message", bodies.every((entry) => !/Request failed|TypeError|at Object\.|stack trace/.test(entry.html)));

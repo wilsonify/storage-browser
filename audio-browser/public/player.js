@@ -196,7 +196,7 @@ import { nextIndex, previousIndex, resumeTarget, shouldRetry } from "./player-st
         // the retry flag makes that retry non-recursive.
         const retryable = !requestError.status || requestError.status >= 500;
         if (!(playlistKey && requestError.status === 400) && retryable && !retrying) {
-          start(index, { retry: true });
+          void start(index, { retry: true });
           return;
         }
         const message =
@@ -216,7 +216,7 @@ import { nextIndex, previousIndex, resumeTarget, shouldRetry } from "./player-st
         showError("This track could not be played. Choose another track or press play to try again.");
         return;
       }
-      start(current, { resumeAt: audio.currentTime || 0, retry: true });
+      void start(current, { resumeAt: audio.currentTime || 0, retry: true });
     });
 
     audio.addEventListener("loadedmetadata", () => {
@@ -252,7 +252,7 @@ import { nextIndex, previousIndex, resumeTarget, shouldRetry } from "./player-st
         atEnd = true;
         render();
       } else {
-        start(upcoming);
+        void start(upcoming);
       }
     });
 
@@ -263,7 +263,7 @@ import { nextIndex, previousIndex, resumeTarget, shouldRetry } from "./player-st
           else audio.pause();
           return;
         }
-        start(index);
+        void start(index);
       });
     });
 
@@ -288,23 +288,23 @@ import { nextIndex, previousIndex, resumeTarget, shouldRetry } from "./player-st
           return;
         }
         event.preventDefault();
-        start(index);
+        void start(index);
       });
     }
 
     previous.addEventListener("click", () => {
       const target = previousIndex(current);
-      if (target !== null) start(target);
+      if (target !== null) void start(target);
     });
 
     next.addEventListener("click", () => {
       const target = nextIndex(current, buttons.length);
-      if (target !== null) start(target);
+      if (target !== null) void start(target);
     });
 
     if (playAll) {
       playAll.addEventListener("click", () => {
-        start(0);
+        void start(0);
         playAll.textContent = "Restart playlist";
       });
     }

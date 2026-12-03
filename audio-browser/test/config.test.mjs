@@ -141,9 +141,9 @@ test("the authentication module is byte-identical to the s3-browser original", (
   assert.ok(ours.equals(original), "src/auth.mjs must be an untouched copy, never an edited one");
 });
 
-test("deployment stays a plain wrangler deploy with no Sites wiring", () => {
+test("deployment stays a keep-vars wrangler deploy with no Sites wiring", () => {
   const packageJson = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
-  assert.equal(packageJson.scripts.deploy, "wrangler deploy");
+  assert.equal(packageJson.scripts.deploy, "wrangler deploy --keep-vars");
 
   for (const relative of ["sites.json", "deploy.json", "sites.config.json", ".freebuff/project-id"]) {
     assert.equal(existsSync(join(root, relative)), false, `${relative} must not exist`);
@@ -154,7 +154,7 @@ test("deployment stays a plain wrangler deploy with no Sites wiring", () => {
   assert.ok(example.includes('"name": "audio-browser"'));
 });
 
-test("the audio source never asks S3 for bytes", () => {
+test("the audio source never asks S3 for audio bytes", () => {
   // Streaming is the point: the browser fetches ranges from S3 with a signed
   // URL, so no source file may hold a GetObject call.
   const sources = walk("src").filter((path) => path.endsWith(".mjs"));
@@ -162,4 +162,23 @@ test("the audio source never asks S3 for bytes", () => {
     const contents = readFileSync(join(root, path), "utf8");
     assert.equal(contents.includes("GetObjectCommand"), false, `${path} must not fetch object bytes`);
   }
+});
+
+test("the only object body read is the bounded playlist text read", () => {
+  // A playlist is small text, and even that read is capped and cancelled while
+  // streaming. No other module may read an object body; in particular the
+  // audio path has no body-reading helper at all.
+  const sources = walk("src").filter((path) => path.endsWith(".mjs"));
+  const bodyReaders = sources.filter((path) => readFileSync(join(root, path), "utf8").includes("readBoundedBody"));
+  assert.deepEqual(bodyReaders, ["src/s3.mjs"], "only the S3 adapter reads an object body");
+
+  const s3 = readFileSync(join(root, "src/s3.mjs"), "utf8");
+  assert.match(s3, /MAX_PLAYLIST_BYTES = 65536/);
+  assert.match(s3, /Range: `bytes=0-\$\{MAX_PLAYLIST_BYTES\}`/);
+  assert.match(s3, /readBoundedBody\(response, MAX_PLAYLIST_BYTES\)/);
+  assert.match(s3, /reader\.cancel\(\)/);
+
+  const m3u = readFileSync(join(root, "src/m3u.mjs"), "utf8");
+  assert.match(m3u, /MAX_PLAYLIST_ENTRIES = 500/);
+  assert.match(m3u, /MAX_KEY_BYTES/);
 });

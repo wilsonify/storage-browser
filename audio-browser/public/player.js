@@ -48,22 +48,33 @@ import { nextIndex, previousIndex, resumeTarget, shouldRetry } from "./player-st
     if (!buttons.length) return;
 
     const title = document.getElementById("now-playing-title");
+    const name = document.getElementById("now-playing-name");
+    const position = document.getElementById("now-playing-position");
     const error = document.getElementById("now-playing-error");
     const previous = bar.querySelector("[data-player-prev]");
     const next = bar.querySelector("[data-player-next]");
     const continueLink = document.getElementById("now-playing-continue");
+    const playAll = document.querySelector("[data-play-playlist]");
+    const playlistKey = bar.dataset.playlistKey || "";
 
     let current = -1;
     let controller = null;
     let retrying = false;
     let failed = false;
     let pendingResume = 0;
+    let atEnd = false;
 
     // Revealed only now, so a browser without JavaScript keeps plain links.
     for (const button of buttons) button.hidden = false;
+    if (playAll) playAll.hidden = false;
 
     function titleOf(button) {
       return button.closest(".track-row")?.querySelector(".track-title")?.textContent || button.dataset.playKey;
+    }
+
+    function setTitle(text) {
+      if (name) name.textContent = text;
+      else title.textContent = text;
     }
 
     function render() {
@@ -75,10 +86,18 @@ import { nextIndex, previousIndex, resumeTarget, shouldRetry } from "./player-st
         const glyph = button.querySelector(".track-play-glyph");
         if (glyph) glyph.textContent = playing ? "❚❚" : "▶";
         button.classList.toggle("is-active", active);
+        const row = button.closest(".track-row");
+        if (row) {
+          if (active) row.setAttribute("aria-current", "true");
+          else row.removeAttribute("aria-current");
+        }
       });
       previous.disabled = current <= 0;
       next.disabled = current < 0 || current >= buttons.length - 1;
       if (continueLink) continueLink.hidden = !(current >= 0 && current === buttons.length - 1);
+      if (position) {
+        position.textContent = current < 0 ? "" : `${current + 1} of ${buttons.length}${atEnd ? " · end of playlist" : ""}`;
+      }
     }
 
     function clearError() {
@@ -96,13 +115,25 @@ import { nextIndex, previousIndex, resumeTarget, shouldRetry } from "./player-st
 
     async function requestUrl(button, signal) {
       const params = new URLSearchParams({ key: button.dataset.playKey, prefix: bar.dataset.playPrefix ?? "" });
+      if (playlistKey) params.set("playlist", playlistKey);
       const response = await fetch(`/api/play?${params}`, {
         signal,
         credentials: "same-origin",
         cache: "no-store",
         headers: { accept: "application/json" },
       });
-      if (!response.ok) throw new Error(`playback URL request failed (${response.status})`);
+      if (!response.ok) {
+        let message = "";
+        try {
+          const data = await response.json();
+          if (data && typeof data.error === "string") message = data.error;
+        } catch {
+          // A non-JSON error body still has a status.
+        }
+        const failure = new Error(message || `playback URL request failed (${response.status})`);
+        failure.status = response.status;
+        throw failure;
+      }
       const data = await response.json();
       if (!data || typeof data.url !== "string") throw new Error("playback URL response was malformed");
       return data.url;
@@ -129,13 +160,14 @@ import { nextIndex, previousIndex, resumeTarget, shouldRetry } from "./player-st
       }
 
       current = index;
+      atEnd = false;
       // Only an explicit retry may retry again. Deriving this from `resumeAt`
       // looped forever on a file the decoder rejects at time zero.
       retrying = retry;
       pendingResume = resumeAt;
       clearError();
       bar.hidden = false;
-      title.textContent = titleOf(button);
+      setTitle(titleOf(button));
       render();
 
       try {
@@ -159,7 +191,19 @@ import { nextIndex, previousIndex, resumeTarget, shouldRetry } from "./player-st
         } catch {
           // Nothing to reset in older engines.
         }
-        showError("Could not get a playback link for this track. Try again.");
+        // A playlist edit is authoritative and is not retried. A transient
+        // network or server failure gets the same one retry as a media error;
+        // the retry flag makes that retry non-recursive.
+        const retryable = !requestError.status || requestError.status >= 500;
+        if (!(playlistKey && requestError.status === 400) && retryable && !retrying) {
+          start(index, { retry: true });
+          return;
+        }
+        const message =
+          playlistKey && requestError.status === 400
+            ? "This playlist entry is no longer available. Choose another entry to continue."
+            : "Could not get a playback link for this track. Try again.";
+        showError(message);
       }
     }
 
@@ -169,7 +213,7 @@ import { nextIndex, previousIndex, resumeTarget, shouldRetry } from "./player-st
     audio.addEventListener("error", () => {
       if (current < 0 || !audio.getAttribute("src")) return;
       if (!shouldRetry(retrying)) {
-        showError("This track could not be played. Press play to try again.");
+        showError("This track could not be played. Choose another track or press play to try again.");
         return;
       }
       start(current, { resumeAt: audio.currentTime || 0, retry: true });
@@ -188,12 +232,28 @@ import { nextIndex, previousIndex, resumeTarget, shouldRetry } from "./player-st
       }
     });
 
-    audio.addEventListener("play", render);
+    // Replaying from the native controls after the last track ended must clear
+    // the end-of-playlist label, not leave it stale while audio is playing.
+    audio.addEventListener("play", () => {
+      atEnd = false;
+      render();
+    });
     audio.addEventListener("pause", render);
+    // Seeking away from the last sample means the queue is no longer at its end,
+    // even if the native controls were used rather than Previous/Restart.
+    audio.addEventListener("seeking", () => {
+      if (!atEnd) return;
+      atEnd = false;
+      render();
+    });
     audio.addEventListener("ended", () => {
       const upcoming = nextIndex(current, buttons.length);
-      if (upcoming === null) render();
-      else start(upcoming);
+      if (upcoming === null) {
+        atEnd = true;
+        render();
+      } else {
+        start(upcoming);
+      }
     });
 
     buttons.forEach((button, index) => {
@@ -207,6 +267,31 @@ import { nextIndex, previousIndex, resumeTarget, shouldRetry } from "./player-st
       });
     });
 
+    // Selecting a playlist row starts it immediately. The title stays a real
+    // /track link for keyboard activation and modifier-clicks, which also keeps
+    // the no-JavaScript path working.
+    for (const row of document.querySelectorAll("[data-playlist-entry]")) {
+      const button = row.querySelector("button[data-play-key]");
+      const link = row.querySelector("a.track");
+      const index = buttons.indexOf(button);
+      if (!button || !link || index < 0) continue;
+      link.addEventListener("click", (event) => {
+        if (
+          event.defaultPrevented ||
+          event.detail === 0 ||
+          event.button !== 0 ||
+          event.metaKey ||
+          event.ctrlKey ||
+          event.shiftKey ||
+          event.altKey
+        ) {
+          return;
+        }
+        event.preventDefault();
+        start(index);
+      });
+    }
+
     previous.addEventListener("click", () => {
       const target = previousIndex(current);
       if (target !== null) start(target);
@@ -216,6 +301,13 @@ import { nextIndex, previousIndex, resumeTarget, shouldRetry } from "./player-st
       const target = nextIndex(current, buttons.length);
       if (target !== null) start(target);
     });
+
+    if (playAll) {
+      playAll.addEventListener("click", () => {
+        start(0);
+        playAll.textContent = "Restart playlist";
+      });
+    }
 
     render();
   }

@@ -26,6 +26,36 @@ function build({ objects = OBJECTS, createAdapter, env = baseEnv(), presigner = 
   return { worker, memory, presigner, env };
 }
 
+test("JSON API errors carry no-store, no-referrer and nosniff", async () => {
+  const { worker, env } = build();
+  const bad = await call(worker, "/api/play?key=albums%2Falpha%2F..%2F..%2Fsecret.mp3&prefix=albums%2Falpha%2F", { env });
+  assert.equal(bad.status, 400);
+  for (const [name, value] of [
+    ["cache-control", "no-store"],
+    ["referrer-policy", "no-referrer"],
+    ["x-content-type-options", "nosniff"],
+  ]) {
+    assert.equal(bad.headers.get(name), value, name);
+  }
+
+  const { worker: unconfigured, env: unconfiguredEnv } = build({
+    createAdapter: () => ({
+      async readPlaylistObject() {
+        throw new BudgetExhaustedError();
+      },
+    }),
+  });
+  const unavailable = await call(
+    unconfigured,
+    "/api/play?key=albums%2Falpha%2F01-intro.mp3&prefix=albums%2Falpha%2F&playlist=albums%2Falpha%2Flist.m3u",
+    { env: unconfiguredEnv },
+  );
+  assert.equal(unavailable.status, 503);
+  assert.equal(unavailable.headers.get("cache-control"), "no-store");
+  assert.equal(unavailable.headers.get("referrer-policy"), "no-referrer");
+  assert.equal(unavailable.headers.get("x-content-type-options"), "nosniff");
+});
+
 test("/api/health is public and touches nothing", async () => {
   let called = false;
   const worker = createHandler({

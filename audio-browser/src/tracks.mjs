@@ -9,11 +9,28 @@
 //     MAX_SCAN_PAGES listing pages — never the whole folder.
 //   * Objects that are not MP3s are counted, never silently dropped.
 
+import {
+  AUDIO_CONTENT_TYPE,
+  AUDIO_EXTENSIONS,
+  audioExtensionOf,
+  contentTypeFor,
+  displayTitle,
+  isPlaylistName,
+  isTrackName,
+} from "./names.mjs";
 import { normalizeKey, sanitizePrefix, validateCursor } from "./s3.mjs";
 
-// One constant so widening the allow-list is a one-line change.
-export const AUDIO_EXTENSIONS = Object.freeze(["mp3"]);
-export const AUDIO_CONTENT_TYPE = "audio/mpeg";
+// Re-exported so the rest of the application keeps one import path for the
+// filename rules; names.mjs is the single definition.
+export {
+  AUDIO_CONTENT_TYPE,
+  AUDIO_EXTENSIONS,
+  audioExtensionOf,
+  contentTypeFor,
+  displayTitle,
+  isPlaylistName,
+  isTrackName,
+};
 
 export const DEFAULT_PAGE_SIZE = 24;
 export const MIN_PAGE_SIZE = 6;
@@ -22,6 +39,11 @@ export const MAX_SCAN_PAGES = 5;
 export const SCAN_PAGE_SIZE = 200;
 export const MAX_SCANNED_OBJECTS = MAX_SCAN_PAGES * SCAN_PAGE_SIZE;
 export const MAX_FILTER_LENGTH = 100;
+
+// The browse page shows a resolved entry count for at most this many playlists.
+// Each count is one small S3 read; beyond the bound the row says so instead of
+// quietly omitting the number.
+export const MAX_PLAYLIST_SUMMARIES = 3;
 
 export const SORT_FIELDS = Object.freeze(["name", "modified", "size"]);
 export const SORT_ORDERS = Object.freeze(["asc", "desc"]);
@@ -92,30 +114,6 @@ export function parseTrackParams(searchParams, { pageSize = DEFAULT_PAGE_SIZE } 
   };
 }
 
-/** `mix/02 Theme.MP3` -> `mp3`. */
-export function audioExtensionOf(name) {
-  const text = String(name || "");
-  const dot = text.lastIndexOf(".");
-  if (dot <= 0 || dot === text.length - 1) return "";
-  return text.slice(dot + 1).toLowerCase();
-}
-
-export function isTrackName(name) {
-  return AUDIO_EXTENSIONS.includes(audioExtensionOf(name));
-}
-
-export function contentTypeFor(name) {
-  return isTrackName(name) ? AUDIO_CONTENT_TYPE : null;
-}
-
-/** The file name without its extension, used as the track title. */
-export function displayTitle(name) {
-  const text = String(name || "");
-  const dot = text.lastIndexOf(".");
-  if (dot <= 0) return text;
-  return text.slice(0, dot);
-}
-
 export function matchesFilter(file, query) {
   if (!query) return true;
   return String(file.name || "").toLowerCase().includes(query.toLowerCase());
@@ -152,9 +150,14 @@ export async function collectTracks({ listPage, prefix, cursor, q, pageSize, bud
   const page = {
     tracks: [],
     folders: [],
+    playlists: [],
     // True only once a listing came back untruncated, i.e. every child prefix of
     // this level was seen. Until then the folder list may be missing entries.
     foldersComplete: false,
+    // Separate from playlist *entry counts*: this says whether every object in
+    // the scanned window was inspected for a `.m3u`, not how many entries any
+    // playlist holds.
+    playlistsDiscoveredComplete: false,
     examined: 0,
     matched: 0,
     nonAudio: 0,
@@ -166,6 +169,7 @@ export async function collectTracks({ listPage, prefix, cursor, q, pageSize, bud
   };
 
   const folderSeen = new Set();
+  const playlistSeen = new Set();
   let after = cursor || undefined;
 
   for (let index = 0; index < MAX_SCAN_PAGES; index += 1) {
@@ -186,9 +190,22 @@ export async function collectTracks({ listPage, prefix, cursor, q, pageSize, bud
     }
 
     let filled = false;
+    // A playlist that sorts after the object that filled this page has not been
+    // examined. `playlistsDiscoveredComplete` must stay false in that case, or
+    // the page would imply there are no more playlists in the folder.
+    let processedAllFiles = true;
     for (let fileIndex = 0; fileIndex < listing.files.length; fileIndex += 1) {
       const file = listing.files[fileIndex];
       page.examined += 1;
+      if (isPlaylistName(file.name)) {
+        // A filter narrows tracks, not the folder's playlists: the section
+        // still shows them, with the usual bounded-scan disclosure.
+        if (!playlistSeen.has(file.key)) {
+          playlistSeen.add(file.key);
+          page.playlists.push(file);
+        }
+        continue;
+      }
       if (!isTrackName(file.name)) {
         page.nonAudio += 1;
         continue;
@@ -213,6 +230,7 @@ export async function collectTracks({ listPage, prefix, cursor, q, pageSize, bud
         for (let laterIndex = fileIndex + 1; laterIndex < listing.files.length; laterIndex += 1) {
           const candidate = listing.files[laterIndex];
           page.examined += 1;
+          if (isPlaylistName(candidate.name)) continue;
           if (!isTrackName(candidate.name)) {
             page.nonAudio += 1;
             continue;
@@ -225,15 +243,21 @@ export async function collectTracks({ listPage, prefix, cursor, q, pageSize, bud
         }
         page.hasMore = listing.isTruncated || laterMatch;
         if (!page.hasMore) page.nextCursor = null;
+
+        const lastFile = fileIndex === listing.files.length - 1;
+        if (!lastFile || listing.isTruncated) processedAllFiles = false;
         break;
       }
     }
+
+    if (processedAllFiles && !listing.isTruncated) page.playlistsDiscoveredComplete = true;
 
     if (filled) return page;
 
     if (!listing.isTruncated || !listing.nextCursor) {
       page.hasMore = false;
       page.nextCursor = null;
+      page.playlistsDiscoveredComplete = true;
       return page;
     }
 
@@ -283,6 +307,18 @@ export function trackHref(key, params = {}) {
   return `/track?${searchParams.toString()}`;
 }
 
+/**
+ * `prefix` is always present, even at the bucket root: `/playlist` requires the
+ * folder the playlist key was validated against, and a missing value would be
+ * an invalid request rather than "the root".
+ */
+export function playlistHref(key, params = {}) {
+  const searchParams = new URLSearchParams();
+  searchParams.set("key", key);
+  searchParams.set("prefix", params.prefix || "");
+  return `/playlist?${searchParams.toString()}`;
+}
+
 export function describeSortLabel(sort, order) {
   const field = sort === "modified" ? "modification time" : sort === "size" ? "size" : "filename";
   return `${field} (${order === "desc" ? "descending" : "ascending"})`;
@@ -296,9 +332,11 @@ export function describeSortLabel(sort, order) {
 export function describeBrowseNotice(page, { sort, order, q } = {}) {
   const shown = page.tracks.length;
   const folderCount = (page.folders ?? []).length;
+  const playlistCount = (page.playlists ?? []).length;
   const sortedWithinPage = sort !== "name" || order === "desc";
   const track = (count) => `${count} track${count === 1 ? "" : "s"}`;
   const folder = (count) => `${count} folder${count === 1 ? "" : "s"}`;
+  const playlist = (count) => `${count} playlist${count === 1 ? "" : "s"}`;
   const object = (count) => `${count} object${count === 1 ? "" : "s"}`;
   const scanBound = MAX_SCANNED_OBJECTS.toLocaleString("en-US");
 
@@ -314,6 +352,9 @@ export function describeBrowseNotice(page, { sort, order, q } = {}) {
     if (page.scannedPages > 1) {
       parts.push(`It took ${page.scannedPages} listing pages to reach this result.`);
     }
+    if (page.playlistsDiscoveredComplete === false) {
+      parts.push("Playlists were looked for only in the objects this scan read, so a playlist may exist beyond them.");
+    }
     if (page.scanLimitReached) {
       parts.push("The scan stopped at that limit, so a later object may also match.");
     }
@@ -326,12 +367,21 @@ export function describeBrowseNotice(page, { sort, order, q } = {}) {
   // Lead with what the visitor can act on, not with S3's ordering rules. The
   // per-page sort caveat below still states the bound whenever it matters.
   const parts = [];
-  if (shown === 0 && folderCount > 0) {
-    parts.push(`${folder(folderCount)}. Open one to see its tracks.`);
-  } else if (shown > 0) {
-    parts.push(`${track(shown)}${folderCount ? `, ${folder(folderCount)}` : ""}.`);
-  } else {
+  const counts = [];
+  if (shown > 0) counts.push(track(shown));
+  if (folderCount > 0) counts.push(folder(folderCount));
+  if (playlistCount > 0) counts.push(playlist(playlistCount));
+
+  if (counts.length === 0) {
     parts.push("0 tracks.");
+  } else if (shown === 0 && folderCount > 0 && playlistCount > 0) {
+    parts.push(`${counts.join(", ")}. Open a folder for tracks, or open a playlist.`);
+  } else if (shown === 0 && playlistCount > 0) {
+    parts.push(`${counts.join(", ")}. Open a playlist to see its entries.`);
+  } else if (shown === 0 && folderCount > 0) {
+    parts.push(`${counts.join(", ")}. Open one to see its tracks.`);
+  } else {
+    parts.push(`${counts.join(", ")}.`);
   }
   if (page.scannedPages > 1) {
     parts.push(`It took ${page.scannedPages} listing pages to fill this page, because the folder also holds other files.`);
@@ -352,6 +402,10 @@ export function describeBrowseNotice(page, { sort, order, q } = {}) {
     const which = page.scannedPages === 1 ? "the one listing page" : `the ${page.scannedPages} listing pages`;
     const beyond = page.scannedPages === 1 ? "it" : "them";
     parts.push(`The folder list comes from ${which} this request read, so more folders may exist beyond ${beyond}.`);
+  }
+  if (page.playlistsDiscoveredComplete === false) {
+    const pages = (page.scannedPages ?? 1) === 1 ? "the one listing page" : `the ${page.scannedPages} listing pages`;
+    parts.push(`Playlists were looked for only in ${pages} this request read, so a playlist may exist beyond them.`);
   }
   if (sortedWithinPage) {
     parts.push(`Sorted by ${describeSortLabel(sort, order)} — within this page (${track(shown)}) only, not across the folder.`);

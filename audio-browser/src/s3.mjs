@@ -1,5 +1,5 @@
 // S3 access for audio-browser: credential handling, input validation, one page
-// of listing and one object HEAD.
+// of listing, one object HEAD and one bounded playlist text read.
 //
 // Read-only by construction: this module has no PutObject, CopyObject or Delete
 // call anywhere, and no route could reach one.
@@ -10,11 +10,35 @@
 // same traversal shapes.
 
 import { HeadObjectCommand, ListObjectsV2Command, S3Client } from "@aws-sdk/client-s3";
+import { isPlaylistName } from "./names.mjs";
 import { createPresigner } from "./presign/index.mjs";
 
 // Workers Free allows 50 subrequests per invocation. Requests here never need
 // more than 30, and keeping a lower ceiling makes the bound explicit in tests.
 export const MAX_SUBREQUESTS_PER_INVOCATION = 30;
+
+// S3's maximum object key is 1,024 bytes. The same ceiling is applied to keys
+// named by a playlist, so a resolved entry can never exceed what S3 accepts.
+export const MAX_KEY_BYTES = 1024;
+
+// A playlist is a small text file. The read is bounded before it is parsed, and
+// the extra byte is what proves an object is over the limit even when S3
+// ignores the Range header.
+export const MAX_PLAYLIST_BYTES = 65536;
+
+export class PlaylistReadError extends Error {
+  constructor(message = "That playlist could not be read.") {
+    super(message);
+    this.name = "PlaylistReadError";
+  }
+}
+
+export class PlaylistTooLargeError extends Error {
+  constructor() {
+    super(`Playlists are limited to ${MAX_PLAYLIST_BYTES} bytes.`);
+    this.name = "PlaylistTooLargeError";
+  }
+}
 
 export class BudgetExhaustedError extends Error {
   constructor() {
@@ -120,6 +144,19 @@ export function validateObjectKey(value) {
   return key;
 }
 
+/** The folder a key lives in, with its trailing slash; `""` at the bucket root. */
+export function folderOf(key) {
+  const text = String(key ?? "");
+  const slash = text.lastIndexOf("/");
+  return slash === -1 ? "" : text.slice(0, slash + 1);
+}
+
+/** True when `key` is a file directly inside `prefix`, not in a subfolder. */
+export function isDirectChildOf(key, prefix = "") {
+  const folder = prefix && !prefix.endsWith("/") ? `${prefix}/` : prefix;
+  return folderOf(key) === folder;
+}
+
 /**
  * Validates a keyset pagination cursor. A cursor is a full object key (or a
  * common prefix) from the previous page, so it must live inside the prefix the
@@ -208,11 +245,26 @@ function totalFromContentRange(value) {
   return match && match[1] !== "*" ? Number(match[1]) : null;
 }
 
+/**
+ * Reads at most 8 KiB of an error body. Error XML is tiny; a hostile or broken
+ * endpoint must not be able to make an error path buffer an unbounded body.
+ * Reuses the same streamed cap and cancellation as the playlist body reader.
+ */
+async function readBoundedErrorText(response, maxBytes = 8 * 1024) {
+  try {
+    const bytes = await readBoundedBody(response, maxBytes);
+    return new TextDecoder().decode(bytes.subarray(0, maxBytes));
+  } catch {
+    // A bodyless or non-stream error still carries its status.
+    return "";
+  }
+}
+
 /** Turns a failed presigned fetch into the same shape the SDK's errors have. */
 async function storageErrorFromResponse(response) {
   let name = `HTTP${response.status}`;
   try {
-    const text = await response.text();
+    const text = await readBoundedErrorText(response);
     const match = /<Code>([^<]+)<\/Code>/.exec(text);
     if (match) name = match[1];
   } catch {
@@ -222,6 +274,55 @@ async function storageErrorFromResponse(response) {
   error.name = name;
   error.$metadata = { httpStatusCode: response.status };
   return error;
+}
+
+/**
+ * Reads a streamed body but never keeps more than `maxBytes + 1` bytes.
+ * That single extra byte is the overflow signal; the reader is cancelled at
+ * once, so an ignored Range header or a misleading Content-Length cannot make
+ * this allocate the whole object.
+ */
+async function readBoundedBody(response, maxBytes) {
+  const stream = response.body;
+  if (!stream) return new Uint8Array(0);
+  if (typeof stream.getReader !== "function") {
+    throw new PlaylistReadError("The response body is not a readable stream.");
+  }
+
+  const reader = stream.getReader();
+  const chunks = [];
+  let total = 0;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const chunk = value instanceof Uint8Array ? value : new Uint8Array(value);
+      const room = maxBytes + 1 - total;
+      if (chunk.length >= room) {
+        chunks.push(chunk.subarray(0, room));
+        total += room;
+        await reader.cancel().catch(() => {});
+        break;
+      }
+      chunks.push(chunk);
+      total += chunk.length;
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // A cancelled reader may already be released.
+    }
+  }
+
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.length;
+  }
+  return bytes;
 }
 
 /** The largest key or common prefix on a page; the keyset cursor for the next one. */
@@ -388,6 +489,99 @@ export class S3Adapter {
         throw error;
       }
     }
+  }
+
+  /**
+   * Reads one playlist object as bytes, bounded and budgeted.
+   *
+   * A range request asks for at most MAX_PLAYLIST_BYTES + 1 bytes. The response
+   * is validated before it is trusted: only 200/206 are accepted (plus the
+   * zero-byte 416 described at the status check), a 206 must carry a
+   * well-formed `bytes 0-<end>/<total>` range within the limit, and any content
+   * encoding other than identity is refused. The body itself is read through
+   * `readBoundedBody`, so the cap holds even if S3 ignores Range or the headers
+   * understate the size. This is the only object-body read in the application;
+   * it never fetches audio.
+   */
+  async readPlaylistObject(key, budget) {
+    const safeBucket = this.resolveBucket(null);
+    const safeKey = validateObjectKey(key);
+    if (!isPlaylistName(safeKey)) throw new PlaylistReadError("Only .m3u playlists can be read.");
+
+    if (budget && !budget.take(1)) throw new BudgetExhaustedError();
+    const url = await this.presignerFor(safeBucket).presignGet(safeKey, { expiresIn: 60 });
+    // Accept-Encoding is a forbidden request header in Workers, so it is not
+    // set here; an encoded response is rejected below instead. Workerd also
+    // rejects `redirect: "error"`, so a redirect is left for the status check
+    // below (only 200/206 are accepted).
+    const response = await this.fetchImpl(url, {
+      method: "GET",
+      headers: { Range: `bytes=0-${MAX_PLAYLIST_BYTES}` },
+      redirect: "manual",
+    });
+
+    if (response.status === 404) return { exists: false, bucket: safeBucket, key: safeKey };
+    // A ranged GET of a zero-byte object is a 416 with `Content-Range: bytes */0`.
+    // That is a valid, empty playlist, not a storage failure.
+    if (response.status === 416) {
+      const range = String(response.headers.get("content-range") || "").trim();
+      try {
+        await response.body?.cancel?.();
+      } catch {
+        // The body is discarded; a failed cancel must not change the result.
+      }
+      if (/^bytes \*\/0$/i.test(range)) {
+        return {
+          exists: true,
+          bucket: safeBucket,
+          key: safeKey,
+          bytes: new Uint8Array(0),
+          size: 0,
+          etag: response.headers.get("etag"),
+          modified: isoOrNull(response.headers.get("last-modified")),
+        };
+      }
+      throw new PlaylistReadError("The playlist range was refused.");
+    }
+    if (response.status !== 200 && response.status !== 206) throw await storageErrorFromResponse(response);
+
+    const encoding = String(response.headers.get("content-encoding") || "").trim().toLowerCase();
+    if (encoding && encoding !== "identity") throw new PlaylistReadError("Unexpected content encoding.");
+
+    const declaredLength = response.headers.get("content-length");
+    if (declaredLength !== null && Number(declaredLength) > MAX_PLAYLIST_BYTES) throw new PlaylistTooLargeError();
+
+    let total = null;
+    let expected = null;
+    if (response.status === 206) {
+      const range = /^bytes 0-(\d+)\/(\d+|\*)$/i.exec(String(response.headers.get("content-range") || "").trim());
+      if (!range || range[2] === "*") throw new PlaylistReadError("Invalid Content-Range.");
+      const end = Number(range[1]);
+      total = Number(range[2]);
+      if (!Number.isInteger(end) || !Number.isInteger(total)) throw new PlaylistReadError("Invalid Content-Range.");
+      if (end > MAX_PLAYLIST_BYTES || total > MAX_PLAYLIST_BYTES) throw new PlaylistTooLargeError();
+      if (end + 1 > MAX_PLAYLIST_BYTES) throw new PlaylistTooLargeError();
+      // A 206 for a prefix is not the whole playlist. Accepting a short range
+      // would parse a truncated file while the page reported the full size.
+      if (end + 1 !== total) throw new PlaylistReadError("Content-Range does not cover the whole playlist.");
+      expected = end + 1;
+    }
+
+    const bytes = await readBoundedBody(response, MAX_PLAYLIST_BYTES);
+    if (bytes.length > MAX_PLAYLIST_BYTES) throw new PlaylistTooLargeError();
+    if (expected !== null && bytes.length !== expected) {
+      throw new PlaylistReadError("Content-Range does not match the body.");
+    }
+
+    return {
+      exists: true,
+      bucket: safeBucket,
+      key: safeKey,
+      bytes,
+      size: total ?? bytes.length,
+      etag: response.headers.get("etag"),
+      modified: isoOrNull(response.headers.get("last-modified")),
+    };
   }
 
   async headViaHead(bucket, key, budget) {

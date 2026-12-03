@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import {
+  MAX_PLAYLIST_SUMMARIES,
   MAX_SCANNED_OBJECTS,
   audioExtensionOf,
   breadcrumbs,
@@ -11,6 +12,7 @@ import {
   describeBrowseNotice,
   describeSortLabel,
   displayTitle,
+  isPlaylistName,
   isTrackName,
   matchesFilter,
   parseBrowseParams,
@@ -19,10 +21,11 @@ import {
   parsePageSize,
   parseSort,
   parseTrackParams,
+  playlistHref,
   sortTracks,
   trackHref,
 } from "../src/tracks.mjs";
-import { audioObject, createMemoryS3 } from "./helpers.mjs";
+import { audioObject, createMemoryS3, playlistObject } from "./helpers.mjs";
 
 test("page size is clamped, never trusted", () => {
   assert.equal(parsePageSize(undefined), 24);
@@ -87,10 +90,18 @@ test("MP3 detection is an extension check, and only MP3 is playable", () => {
   assert.equal(audioExtensionOf("albums/trailing."), "");
   assert.equal(audioExtensionOf(".hidden"), "");
   assert.equal(audioExtensionOf(null), "");
+  assert.equal(audioExtensionOf("albums.v1/01"), "", "a dot in a folder is not an extension");
+  assert.equal(audioExtensionOf("albums.v1/01.mp3"), "mp3");
+  assert.equal(audioExtensionOf("albums/.mp3"), "", "a hidden file is hidden in any folder");
 
   assert.equal(isTrackName("albums/a.mp3"), true);
   assert.equal(isTrackName("albums/a.wav"), false);
   assert.equal(isTrackName("albums/a.mp3.txt"), false);
+  assert.equal(isTrackName("albums.v1/notes"), false, "a folder ending in .mp3 is still a folder");
+  assert.equal(isTrackName("albums/.mp3"), false);
+  assert.equal(isPlaylistName("albums/list.m3u"), true);
+  assert.equal(isPlaylistName("albums/.m3u"), false);
+  assert.equal(isPlaylistName("albums/list.m3u8"), false);
 
   assert.equal(contentTypeFor("a.mp3"), "audio/mpeg");
   assert.equal(contentTypeFor("a.wav"), null);
@@ -98,6 +109,8 @@ test("MP3 detection is an extension check, and only MP3 is playable", () => {
   assert.equal(displayTitle("01 Intro.mp3"), "01 Intro");
   assert.equal(displayTitle("nolastdot"), "nolastdot");
   assert.equal(displayTitle(".hidden"), ".hidden");
+  assert.equal(displayTitle("albums.v1/01 Intro.mp3"), "01 Intro", "a dot in a folder is not an extension");
+  assert.equal(displayTitle("folder.name/song"), "song");
 });
 
 test("filters are case-insensitive on the file name", () => {
@@ -462,4 +475,109 @@ test("a filtered notice counts matches beyond the page", () => {
     { sort: "name", order: "asc", q: "mp3" },
   );
   assert.match(notice, /Matched 13 of 13 examined objects for “mp3”; this page shows 12 tracks\./);
+});
+
+test("a .m3u is a playlist, not a track or an unsupported object", async () => {
+  const memory = createMemoryS3({
+    objects: [
+      audioObject("mix/01.mp3"),
+      playlistObject("mix/LIST.M3U", "#EXTM3U\n01.mp3\n"),
+      playlistObject("mix/list.m3u", "#EXTM3U\n01.mp3\n"),
+      audioObject("mix/notes.txt"),
+    ],
+  });
+
+  const page = await collectTracks({ listPage: (args) => memory.listPage(args), prefix: "mix/", pageSize: 24 });
+
+  assert.deepEqual(page.tracks.map((track) => track.name), ["01.mp3"]);
+  assert.deepEqual(page.playlists.map((playlist) => playlist.name), ["LIST.M3U", "list.m3u"]);
+  assert.equal(page.nonAudio, 1, "playlists are excluded from the non-audio count too");
+  assert.equal(page.examined, 4, "a playlist is still examined");
+  assert.equal(page.playlistsDiscoveredComplete, true);
+});
+
+test("playlist discovery says when the page filled before a later playlist", async () => {
+  const memory = createMemoryS3({
+    objects: [audioObject("mix/01.mp3"), playlistObject("mix/later.m3u", "#EXTM3U\n01.mp3\n")],
+  });
+
+  const page = await collectTracks({ listPage: (args) => memory.listPage(args), prefix: "mix/", pageSize: 1 });
+
+  assert.deepEqual(page.tracks.map((track) => track.name), ["01.mp3"]);
+  assert.deepEqual(page.playlists, []);
+  assert.equal(page.playlistsDiscoveredComplete, false);
+
+  const notice = describeBrowseNotice(page, { sort: "name", order: "asc", q: "" });
+  assert.match(notice, /Playlists were looked for only in the one listing page this request read/);
+  assert.match(notice, /a playlist may exist beyond them/);
+});
+
+test("playlists are still discovered while a track filter is active", async () => {
+  const memory = createMemoryS3({
+    objects: [
+      audioObject("mix/01 Intro.mp3"),
+      audioObject("mix/02 Outro.mp3"),
+      playlistObject("mix/list.m3u", "#EXTM3U\n01 Intro.mp3\n"),
+    ],
+  });
+
+  const page = await collectTracks({ listPage: (args) => memory.listPage(args), prefix: "mix/", q: "intro", pageSize: 24 });
+
+  assert.deepEqual(page.tracks.map((track) => track.name), ["01 Intro.mp3"]);
+  assert.deepEqual(page.playlists.map((playlist) => playlist.name), ["list.m3u"]);
+  assert.equal(page.playlistsDiscoveredComplete, true);
+});
+
+test("a playlist discovered on a later listing page is kept once", async () => {
+  const pages = [
+    {
+      folders: [],
+      files: [{ name: "01.mp3", key: "mix/01.mp3", size: 1 }],
+      isTruncated: true,
+      nextCursor: "mix/01.mp3",
+    },
+    {
+      folders: [],
+      files: [
+        { name: "later.m3u", key: "mix/later.m3u", size: 10 },
+        { name: "later.m3u", key: "mix/later.m3u", size: 10 },
+      ],
+      isTruncated: false,
+      nextCursor: null,
+    },
+  ];
+  let call = 0;
+
+  const page = await collectTracks({ listPage: async () => pages[call++], prefix: "mix/", pageSize: 4 });
+
+  assert.deepEqual(page.tracks.map((track) => track.name), ["01.mp3"]);
+  assert.deepEqual(page.playlists.map((playlist) => playlist.name), ["later.m3u"]);
+  assert.equal(page.playlistsDiscoveredComplete, true);
+});
+
+test("the playlist discovery count is bounded at three summary reads", () => {
+  assert.equal(MAX_PLAYLIST_SUMMARIES, 3);
+});
+
+test("playlist hrefs always name the folder the key was validated against", () => {
+  assert.equal(playlistHref("mix/list.m3u", { prefix: "mix/" }), "/playlist?key=mix%2Flist.m3u&prefix=mix%2F");
+  assert.equal(playlistHref("list.m3u"), "/playlist?key=list.m3u&prefix=");
+});
+
+test("the notice counts playlists without implying they were played", () => {
+  const notice = describeBrowseNotice(
+    {
+      tracks: [],
+      folders: [],
+      playlists: [{}],
+      examined: 1,
+      nonAudio: 0,
+      scannedPages: 1,
+      scanLimitReached: false,
+      filtered: false,
+      playlistsDiscoveredComplete: true,
+    },
+    { sort: "name", order: "asc", q: "" },
+  );
+  assert.match(notice, /^1 playlist\. Open a playlist to see its entries\.$/);
 });

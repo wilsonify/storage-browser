@@ -141,6 +141,7 @@ main {
 
 .page-title {
   margin: 0 0 14px;
+  overflow-wrap: anywhere;
   font-family: var(--serif);
   font-size: clamp(1.5rem, 1.1rem + 1.4vw, 2.1rem);
   font-weight: 600;
@@ -498,6 +499,136 @@ select {
   align-self: center;
   font-size: 0.85rem;
   font-weight: 600;
+}
+
+.now-playing-title-playlist {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+}
+
+.now-playing-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.now-playing-position {
+  flex: 0 0 auto;
+  margin-left: 0;
+  color: var(--ink-faint);
+  font-size: 0.82rem;
+  font-variant-numeric: tabular-nums;
+  font-weight: 400;
+}
+
+/* ------------------------------------------------------------ playlists -- */
+
+.playlists {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+  overflow: hidden;
+}
+
+.playlist-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 16px;
+  padding: 12px 16px;
+}
+
+.playlist-row + .playlist-row {
+  border-top: 1px solid var(--line);
+}
+
+.playlist-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.playlist-name {
+  overflow-wrap: anywhere;
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.playlist-name:hover {
+  text-decoration: underline;
+}
+
+.playlist-meta,
+.playlist-note {
+  overflow-wrap: anywhere;
+  color: var(--ink-faint);
+  font-size: 0.8rem;
+}
+
+.playlist-counts {
+  margin: 0 0 4px;
+  color: var(--ink-soft);
+  font-size: 0.9rem;
+}
+
+.playlist-file {
+  margin: 0 0 14px;
+  overflow-wrap: anywhere;
+}
+
+.playlist-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 14px;
+  margin: 0 0 18px;
+}
+
+.track-index {
+  flex: 0 0 auto;
+  width: 2.2em;
+  text-align: right;
+  color: var(--ink-faint);
+  font-size: 0.78rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.track-row[aria-current="true"] {
+  background: var(--surface-sunk);
+}
+
+.playlist-queue .track-meta {
+  overflow-wrap: anywhere;
+}
+
+.playlist-invalid {
+  margin-top: 22px;
+}
+
+.playlist-invalid ul {
+  margin: 10px 0 0;
+  padding-left: 20px;
+}
+
+.playlist-invalid code {
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 780px) {
+  .playlist-row {
+    align-items: flex-start;
+  }
+
+  .playlist-open {
+    width: 100%;
+    justify-content: center;
+  }
 }
 
 @media (max-width: 780px) {

@@ -2,7 +2,8 @@
 
 A small, HTML-native browser and player for **MP3 audio in a private S3 bucket**.
 Server-rendered pages, one Cloudflare Worker, no database, no frontend framework,
-no build step for the UI.
+no build step for the UI. Plain `.m3u` playlists are supported as a first-class
+way into the same tracks.
 
 The browser streams the audio itself: a track page renders one short-lived
 presigned URL and a native `<audio controls>` element, so playback and seeking
@@ -19,10 +20,15 @@ passes through the Worker.
   `GET /api/play`, which mints one signed URL per play (so a tab left open past
   the TTL still works) and returns it with `no-store`. The title still links to
   the detail page
+- Playlists: a folder page lists its `.m3u` files, a playlist page shows the
+  resolved queue, and one click plays it in file order. `#PLAYLIST:` names,
+  `#EXTINF` titles/durations, nested relative entries, duplicates and
+  per-entry invalid lines are all preserved and explained; see **Playlists**
+  below
 - Continuous play as a progressive enhancement: when a track ends, the next
   track loads — on the detail page by navigating, in the list by playing the next
-  row. Without JavaScript the detail page still plays and both pages still link
-  onward; the list keeps plain links and never reveals its dead play controls
+  row. Without JavaScript the detail page still plays and all list rows still
+  link onward; the play controls stay hidden rather than dead
 - Honest bounded-result labels: sorting applies to the tracks on the page, a
   request scans at most five listing pages — up to 1,000 objects when filtering,
   fewer when not — never the folder, and a folder list the scan did not finish
@@ -34,15 +40,68 @@ passes through the Worker.
 
 - No uploads, deletes, moves, renames or copies — the source contains no write
   call against S3
-- No ID3 tag parsing, so titles come from file names and duration comes from the
-  browser's own decoder
-- No transcoding, waveforms, playlists, favourites or listening history
+- No ID3 tag parsing, so titles come from file names, playlist `#EXTINF`
+  metadata, or the browser's own decoder
+- No transcoding, waveforms, playlist editing, favourites or listening history
+- No HLS/M3U8, no playlist URL imports, no playlist writes
 - No database, KV, R2, Durable Object or queue
 - No client-side framework, bundler or transpiler
 
-Scope is **MP3 only** (`AUDIO_EXTENSIONS` in `src/tracks.mjs` is the single
+Scope is **MP3 only** (`AUDIO_EXTENSIONS` in `src/names.mjs` is the single
 allow-list). Other extensions are listed as "not MP3 audio" and can only be
-downloaded.
+downloaded. Playlists are plain `.m3u`; `.m3u8` is HLS and is left unsupported.
+
+## Playlists
+
+A playlist is a UTF-8 `.m3u` text file stored beside the tracks. It must be a
+direct child of the folder you open (`albums/alpha/list.m3u` for
+`prefix=albums/alpha/`), and it is opened at `/playlist?key=...&prefix=...`.
+
+Supported syntax:
+
+- `#EXTM3U`, and `#PLAYLIST:<name>` for the page title (otherwise the file name)
+- `#EXTINF:<seconds>,<title>` before the path it describes; empty or malformed
+  metadata falls back to the file name, and unknown `#` comments are ignored
+- CRLF, LF or CR; a UTF-8 BOM; blank/whitespace-only lines
+- Relative paths, including nested ones (`01 - Disc/04 - Song.mp3`); forward and
+  backslashes are both separators, and a leading `./` is dropped. A leading
+  segment that looks like a URL scheme or drive (`Track: Live.mp3`,
+  `C:music.mp3`) is refused as external; a nested `Disc/Track: Live.mp3` is
+  allowed
+- Paths are kept literally: surrounding whitespace and `%` are part of the key,
+  never trimmed or URL-decoded
+
+The file's own folder is the only allowed base. An entry is invalid — listed in
+a separate disclosure, not silently dropped — when it is absolute, UNC,
+drive-relative, a URL, has a control character or a `..`/empty/`.` segment, has
+encoded traversal, is not an MP3 path relative to that folder, or resolves past
+S3's 1,024-byte key limit. Any `#EXT-X-` tag rejects the whole file as HLS. The
+read is capped at 64 KiB and 500 entries, and only 200/206 responses are
+accepted; an oversized or encoded response is rejected. A ranged GET of a
+zero-byte object returns `416` with `Content-Range: bytes */0`, which is treated
+as a valid empty playlist rather than a storage failure.
+
+The queue counts **source path lines**, **resolved MP3 entries** and **invalid
+entries** separately. A queued entry is not checked for existence: S3 is asked
+for an object only when it plays, so a missing object fails at that point rather
+than disappearing from the count. Duplicates and file order are kept.
+
+`/api/play` without `playlist` keeps the original direct-child contract and makes
+no S3 call. With `playlist`, the Worker re-reads and parses the playlist on every
+request and signs only an exact match against its resolved entries, which is how
+nested entries can play without widening the direct-child rule. The playlist read
+is one bounded ranged GET; a malformed, changed or missing playlist is a JSON
+`400`, never a URL. A playlist changed so that an entry is removed or altered
+returns that JSON `400` on the entry's next play; entries that remain exact
+members still play, and Previous/Next remain usable.
+
+A folder page reads entry counts for at most the first three playlists (one small
+read each); the rest say "Entry count unavailable", and the notice says when the
+listing scan did not reach the end of the folder. The page never HEADs each
+entry. Playback is page-scoped: opening another page stops it, and there is no
+browser storage. Without JavaScript the queue titles are ordinary `/track` links
+and the play controls are hidden; with JavaScript a click on a queue title starts
+that entry, while a modifier-click still opens its track page.
 
 ## Quick start
 
@@ -87,11 +146,14 @@ request fail with a validation error).
 | `ACCESS_TEAM_DOMAIN` | Your Access team domain. Empty fails closed with 503. |
 | `ACCESS_AUD` | The Access application's AUD tag. Empty fails closed with 503. |
 
-`/api/play` needs no var of its own. It requires `key` and `prefix`, accepts only
-an MP3 that is a direct child of that prefix (the folder the list came from), and
-returns `{ "url": ..., "expiresAt": ... }`. It signs with the same credentials
-and TTL as the track page and makes no S3 call. Every other value, including a
-malformed or out-of-folder key, is a JSON `400` before anything is signed.
+`/api/play` needs no var of its own. It requires `key` and `prefix` and returns
+`{ "url": ..., "expiresAt": ... }`, signed with the same credentials and TTL as
+the track page. Without `playlist` it accepts only an MP3 that is a direct child
+of that prefix (the folder the list came from) and makes no S3 call. With
+`playlist` — an `.m3u` direct child of the same prefix — it re-reads that small
+file and accepts only an exact resolved entry, so nested entries are playable
+without weakening the direct-child rule. Every other value, including a malformed
+or out-of-folder key or playlist, is a JSON `400` before anything is signed.
 
 Secrets (never commit these):
 
@@ -115,6 +177,8 @@ npx wrangler secret put AWS_SECRET_ACCESS_KEY
 
 ## Deploy
 
+For a **new** Worker:
+
 ```bash
 cd audio-browser
 cp wrangler.example.jsonc wrangler.jsonc   # gitignored
@@ -123,6 +187,8 @@ npx wrangler deploy
 npx wrangler secret put AWS_ACCESS_KEY_ID
 npx wrangler secret put AWS_SECRET_ACCESS_KEY
 ```
+
+### First deployment: Access and variables
 
 Then, in the Cloudflare dashboard:
 
@@ -142,6 +208,36 @@ Access protects the whole hostname once enabled, so `/api/health` is behind the
 login too. The Worker still answers it without touching storage; it is simply not
 reachable by an anonymous caller. Add an Access **Bypass** policy for that path
 if an external uptime check needs it.
+
+### Redeploying a dashboard-configured Worker
+
+This Worker's bucket, team domain and AUD are dashboard variables, not values in
+`wrangler.example.jsonc`. Do **not** copy the example over the live config and
+run a plain `wrangler deploy`: the example's empty `ACCESS_AUD` and bucket would
+be uploaded, taking the site down.
+
+Use a gitignored `wrangler.jsonc` populated with the real non-secret vars, or
+keep the dashboard values with:
+
+```bash
+npx wrangler deploy --keep-vars
+```
+
+`--keep-vars` only protects values the config does not set. With that flag, the
+config must either omit `vars` or carry the real values; an example config whose
+`ACCESS_AUD` and bucket are still empty will upload those empty values. Wrangler
+never deletes secrets on deploy, with or without the flag.
+
+Confirm the result and keep a known-good version for restores:
+
+```bash
+npx wrangler versions list --name audio-browser
+npx wrangler versions deploy <known-good-version-id>@100 --name audio-browser
+```
+
+`wrangler rollback` is not equivalent: it restores the previous *deployment*,
+which may itself be a partial or broken one. Deploy a known-good version id
+instead.
 
 Verify what will be uploaded before deploying:
 
@@ -173,14 +269,18 @@ audio-browser needs exactly two actions, and no write permission at all:
 }
 ```
 
-`s3:GetObject` also authorises `HeadObject` and the presigned ranged reads the
-browser makes. Do **not** grant `s3:PutObject`, `s3:DeleteObject` or
+`s3:GetObject` also authorises `HeadObject`, the presigned ranged reads the
+browser makes, and the one bounded playlist text read per playlist page or
+playlist-mode play. Do **not** grant `s3:PutObject`, `s3:DeleteObject` or
 `s3:CopyObject`. Rotating the key takes effect on `wrangler secret put`; revoking
 a person is an Access policy change.
 
 The playback URLs handed to the browser are bearer credentials for one object
 until they expire, which is why pages are `no-store`, links are
 `Referrer-Policy: no-referrer`, and the TTL defaults to an hour rather than a week.
+API responses and static assets carry the same `no-store`, `no-referrer` and
+`X-Content-Type-Options: nosniff` headers; assets are served through the Worker
+so they cannot bypass that policy.
 
 ## Tests
 
@@ -213,7 +313,10 @@ Worker bundle in workerd, with no AWS account, credentials or network:
    breadcrumbs, a folder of tracks, the non-MP3 count, page 1 → 2 → 3 by keyset
    cursor, an in-page sort, the matched-versus-examined filter, the 1,000-object
    scan bound, the empty and non-MP3 track pages, a denied object and a missing
-   object.
+   object. A reference-shaped playlist fixture adds nested entries, a duplicate,
+   a missing object and each invalid path shape; the folder summary, queue page,
+   counts, order, escaping, no-JS links and one-read/no-HEAD budget are checked,
+   as are an HLS file, an oversized file and invalid UTF-8.
 4. It fetches the **playback URL** three ways: full (200), `Range: bytes=0-1023`
    (206, 1,024 bytes, `Content-Range: bytes 0-1023/2048`), and the download
    (200, `attachment` disposition). The object is stored as
@@ -223,10 +326,14 @@ Worker bundle in workerd, with no AWS account, credentials or network:
    presigned and that minting it made no S3 request, then ranges that URL at a
    non-zero offset. Malformed keys (missing, traversal, leading slash, NUL,
    non-MP3, outside the folder) must be JSON `400`s that never reach storage.
+   In playlist mode it asserts a nested entry is signed, the playlist is read
+   exactly once with no HEAD, a non-member is refused without a signature, and
+   a missing entry's URL is a storage 404 while the next entry still ranges
+   successfully.
 6. A second phase runs the **production** entry (`src/worker.mjs`) against the
    same mock with Access configured and no token: `/api/health` answers 200,
-   `/browse`, `/styles.css` and `/api/play` are `401` with
-   `WWW-Authenticate: Bearer`, and the mock sees no listing request.
+   `/browse`, `/styles.css`, `/api/play` and `/playlist` are `401` with
+   `WWW-Authenticate: Bearer`, and the mock sees no storage request.
 
 Substitutions, stated plainly: S3 is the mock, and the authenticated phase uses
 `src/dev-entry.mjs`, which wraps the same `createHandler` as production — real
@@ -236,8 +343,10 @@ error mapping) is the code that ships. The run leaves `wrangler.e2e.jsonc` and
 `.wrangler/e2e/*.log` behind; both are gitignored.
 
 The suite also asserts that Phase 1 source contains no `PutObject` /
-`CopyObject` / `DeleteObject` / `GetObject` call (bytes never pass through the
-Worker), that the production entry does not import the development harness, that
+`CopyObject` / `DeleteObject` / `GetObject` call (no audio bytes pass through the
+Worker; the only content body it reads is the bounded playlist text, and the
+HEAD fallback reads and cancels one byte to learn an object's size), that the
+production entry does not import the development harness, that
 the pre-deploy bundle contains no development code, and that the presigned URL's
 signature matches AWS's own SigV4 signer byte for byte (apart from the documented
 `UNSIGNED-PAYLOAD` token).
@@ -246,11 +355,14 @@ signature matches AWS's own SigV4 signer byte for byte (apart from the documente
 
 Hosting fits the Free plan as implemented: no KV, D1, R2, Durable Objects or
 Queues. A browse page is one listing call (up to five when it must skip other
-objects, or when filtering); a track page is one `HEAD` plus a bounded listing
-scan (up to five pages, for the same reason); one list play is one `/api/play`
-request (a retry after a dead URL makes a second).
-Audio bytes are fetched by the browser directly from S3, so the bytes themselves
-cost no Worker request and none of the Workers CPU budget is spent on streaming.
+objects, or when filtering) plus at most three small playlist reads for entry
+counts; a track page is one `HEAD` plus a bounded listing scan (up to five pages,
+for the same reason); one list play is one `/api/play` request (a retry after a
+dead URL makes a second); one playlist play is one `/api/play` request plus one
+small playlist read (a retry after a dead URL makes a second of each). Audio
+bytes are fetched by the browser directly from S3, so
+the bytes themselves cost no Worker request and none of the Workers CPU budget
+is spent on streaming.
 
 ## Reused from its siblings
 
@@ -259,7 +371,7 @@ cost no Worker request and none of the Workers CPU budget is spent on streaming.
 | `src/auth.mjs` | `s3-browser/cloudflare/auth.mjs` | None. Byte-identical, and `test/config.test.mjs` compares the two files: a divergent copy of an authentication boundary is a security risk. |
 | `src/auth.mjs` tests | `s3-browser/cloudflare/auth.test.mjs` | None; the module path is identical. |
 | `src/presign/custom.mjs` | `photo-browser/src/presign/custom.mjs` | Adds the `responseContentType` override. |
-| `src/s3.mjs` validators, `S3Adapter` | `photo-browser/src/s3.mjs` (which took them from `s3-browser`) | `AUDIO_BROWSER_BUCKET`, no ranged metadata read, no thumbnail helper. |
+| `src/s3.mjs` validators, `S3Adapter` | `photo-browser/src/s3.mjs` (which took them from `s3-browser`) | `AUDIO_BROWSER_BUCKET`, no thumbnail helper, plus the bounded playlist text read. |
 | `src/tracks.mjs` paging model | `photo-browser/src/photos.mjs` | MP3 predicate instead of a query filter, plus a non-audio count. |
 | `scripts/` | `photo-browser/scripts/` | Mock S3 serves a signed `response-content-type`; the e2e asserts `206` streaming. |
 | CSS design tokens | `s3-browser/index.html` | Visual language only. |
@@ -280,21 +392,36 @@ Phase 2 scaffolding — an audio page needs none of it.
   so and the player offers a notice. Raise the value (up to S3's 604,800
   seconds) if your files are longer than an hour.
 - **List playback is page-scoped and does not survive navigation.** The bar plays
-  the page's tracks in order; at the last one it stops and both the bar and the
-  track page offer "Continue to the next page". Opening another page reloads the
-  document and playback ends. A URL that dies mid-track is re-minted once and
-  resumes where it stopped; a second failure is shown and the play button retries.
+  the page's tracks in order; at the last one it stops (a playlist says "End of
+  playlist") and the browse bar offers "Continue to the next page". Opening
+  another page reloads the document and playback ends. A URL that dies mid-track
+  is re-minted once and resumes where it stopped; a second failure is shown and
+  the play button retries.
 - **List playback needs JavaScript.** The play controls are hidden until the
-  script reveals them; every row is still a link to the detail page, which works
-  without it.
-- **No duration until the browser loads the file.** The page does not read ID3
-  frames or estimate duration from bitrate; `<audio>` reports it itself.
+  script reveals them; every row is still a link to the detail page (including
+  every playlist queue row), which works without it.
+- **A playlist queue is resolved, not verified.** Entry counts and positions do
+  not check that each object exists; a missing object is discovered when it
+  plays, and the file's order and duplicates are kept. Playlists are plain
+  `.m3u` only: HLS/`.m3u8`, absolute or URL entries, and entries that leave the
+  playlist's folder are refused or listed as invalid. The file is limited to
+  64 KiB and 500 entries, and entry keys to S3's 1,024 bytes; a zero-byte file
+  is a valid empty playlist. Only the first three
+  playlist counts on a folder page are read; the rest say so.
+- **No ID3 tag parsing.** Titles come from file names or playlist `#EXTINF`
+  metadata, and a playlist's stated duration is shown as the file's own claim;
+  the browser's decoder is the authority once a track loads.
 - **No search across folders.** There is no index, by design.
 - **The browser is the player.** Playback support is whatever the visitor's
   browser supports for MP3 — universal in practice, but not measured here.
 - **No CI wiring.** `.github/workflows/quality.yml` still runs `s3-browser` only,
   matching `photo-browser`; `npm run verify` plus `npm run test:e2e` are the gate
   for this app.
+- **A playlist entry that stops being an exact member returns `400`.** A
+  playlist that changes after the page loaded is re-read on every play; if the
+  current entry was removed or altered, that play is refused with a clear
+  message, while entries that remain exact members still play and Previous/Next
+  stay usable.
 - **Live-bucket playback is verified by hand, not by the suite.** A real object
   from this deployment's bucket was fetched on 2026-12-02: a non-zero-offset
   `Range` request answered `206` with the correct `Content-Range`, and the

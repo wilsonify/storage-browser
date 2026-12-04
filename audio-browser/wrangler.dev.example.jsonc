@@ -25,6 +25,7 @@
     "S3_ENDPOINT": "",
     "PAGE_SIZE": "24",
     "PRESIGN_TTL_SECONDS": "3600",
+    "PLAYLIST_ROOT_PREFIX": "music/",
     "ACCESS_TEAM_DOMAIN": "",
     "ACCESS_AUD": ""
   },

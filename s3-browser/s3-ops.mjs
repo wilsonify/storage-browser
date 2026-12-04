@@ -13,6 +13,12 @@ import { basename, join, normalize, resolve } from "node:path";
 
 const MAX_EXPANDED_OBJECTS = 50000;
 
+function payloadTooLarge(maxBytes) {
+  const error = new Error(`Playlists are limited to ${maxBytes} bytes.`);
+  error.name = "PayloadTooLargeError";
+  return error;
+}
+
 function ensureFolderPrefix(value) {
   return value.endsWith("/") ? value : `${value}/`;
 }
@@ -184,6 +190,52 @@ export class AwsS3Ops {
     const head = await this.client.send(new HeadObjectCommand({ Bucket: bucket, Key: key }));
     const bodyResp = await this.client.send(new GetObjectCommand({ Bucket: bucket, Key: key }));
     return { head, body: bodyResp.Body };
+  }
+
+  /**
+   * One GetObject for a playlist; the ETag comes from the same response as the
+   * bytes. The body is read with a hard ceiling, so an oversized or mislabeled
+   * object is refused instead of being buffered whole.
+   */
+  async getPlaylistObject(bucket, key, maxBytes) {
+    const resp = await this.client.send(new GetObjectCommand({ Bucket: bucket, Key: key }));
+    const declared = Number(resp.ContentLength);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      resp.Body?.destroy?.();
+      throw payloadTooLarge(maxBytes);
+    }
+
+    const chunks = [];
+    let total = 0;
+    for await (const chunk of resp.Body) {
+      total += chunk.length;
+      if (total > maxBytes) {
+        resp.Body.destroy?.();
+        throw payloadTooLarge(maxBytes);
+      }
+      chunks.push(chunk);
+    }
+
+    return {
+      bucket,
+      key,
+      bytes: Buffer.concat(chunks),
+      etag: resp.ETag || null,
+      lastModified: resp.LastModified ? new Date(resp.LastModified).toISOString() : null,
+    };
+  }
+
+  /** Conditional playlist write; there is deliberately no unconditional variant. */
+  async putPlaylistObject({ bucket, key, body, contentType, ifMatch, ifNoneMatch }) {
+    const resp = await this.client.send(new PutObjectCommand({
+      Bucket: bucket,
+      Key: key,
+      Body: body,
+      ContentType: contentType || "text/plain; charset=utf-8",
+      IfMatch: ifMatch || undefined,
+      IfNoneMatch: ifNoneMatch || undefined,
+    }));
+    return { bucket, key, etag: resp.ETag || null };
   }
 
   async listAllKeysForPrefix(bucket, prefix) {

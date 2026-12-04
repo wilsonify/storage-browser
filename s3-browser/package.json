@@ -8,7 +8,7 @@
   "scripts": {
     "start": "node server.mjs",
     "test": "node --test",
-    "test:cloudflare": "node --test cloudflare/auth.test.mjs cloudflare/worker.test.mjs cloudflare/operations.test.mjs cloudflare/s3-adapter.test.mjs",
+    "test:cloudflare": "node --test cloudflare/auth.test.mjs cloudflare/worker.test.mjs cloudflare/operations.test.mjs cloudflare/s3-adapter.test.mjs cloudflare/playlist.test.mjs",
     "test:coverage": "node scripts/coverage.mjs",
     "check:syntax": "node scripts/check-syntax.mjs",
     "check:deploy": "node scripts/check-deploy.mjs",

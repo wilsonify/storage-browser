@@ -130,7 +130,8 @@ Sources: [Workers limits](https://developers.cloudflare.com/workers/platform/lim
 - `cloudflare/worker.mjs` — Worker entry point implementing the `/api/*` endpoints
 - `cloudflare/auth.mjs` — Cloudflare Access JWT verification (RS256, WebCrypto)
 - `cloudflare/s3-adapter.mjs` — S3 adapter; validates bucket/key parameters and keeps credentials in Worker secrets
-- `cloudflare/worker.test.mjs`, `cloudflare/auth.test.mjs` — validation and authentication tests
+- `playlist-root.mjs` — shared playlist-authoring rules: `PLAYLIST_ROOT_PREFIX` validation, which keys may be copied as entries, the 65,536-byte ceiling and strict UTF-8 decoding. Imported by both the Worker and the local server so they cannot drift
+- `cloudflare/worker.test.mjs`, `cloudflare/auth.test.mjs`, `cloudflare/playlist.test.mjs` — validation, authentication and playlist tests
 
 ### Authentication
 
@@ -160,6 +161,7 @@ Vars in your local `wrangler.jsonc`, copied from [wrangler.example.jsonc](wrangl
 | `ACCESS_AUD` | The Access application's Application Audience (AUD) tag. Empty = fail closed. |
 | `ALLOWED_ORIGINS` | Comma-separated exact browser origins allowed to read API responses. Empty denies all cross-origin use; the bundled UI is same-origin and needs no entry. |
 | `S3_BROWSER_BUCKET` | Default bucket, as a single name **string**. |
+| `PLAYLIST_ROOT_PREFIX` | Bucket-root namespace for *Copy as M3U entry*, e.g. `music/`. Must match the audio-browser's value. Empty hides the copy action; a malformed value (leading slash, backslash, no trailing slash, empty/`.`/`..` segments) makes `/api/config` fail with `503`. Not a security boundary: the IAM key may reach more of the bucket. |
 | `ALLOWED_BUCKETS` | Comma-separated allow-list **string**. Empty exposes every bucket the IAM key can reach. Both values must be strings: a JSON array makes every API request fail with `400 Invalid bucket: bucket must be a string`. |
 | `AWS_REGION` | Optional S3 region; defaults to `us-east-1`. |
 
@@ -178,6 +180,61 @@ CORS is not authentication. It only decides which browser origins may read
 responses, and only configured origins ever receive an
 `Access-Control-Allow-Origin` header. No response or preflight returns `*`.
 
+### Playlist editing
+
+`.m3u` playlists can be edited in place from the file list (double-click a
+playlist, or right-click → **Edit playlist**). Everything else stays
+downloadable only: the editor and the playlist API refuse non-`.m3u` keys with
+`415`.
+
+The editor is a native `<dialog>` with a monospace textarea:
+
+- Load and save go through a dedicated playlist API, never the general upload
+  path. `GET /api/playlist?bucket=&key=` returns `text/plain; charset=utf-8` and
+  the **ETag from the same `GetObject`** that supplied the bytes (one request,
+  never bytes and ETag separately). It refuses missing objects (`404`), objects
+  over 65,536 bytes (`413`) and invalid UTF-8 (`415`).
+- `PUT /api/playlist?bucket=&key=` requires `If-Match: <etag>` or, for creation,
+  `If-None-Match: *`; the Worker forwards the condition to `PutObjectCommand`.
+  There is no unconditional write, and the wildcard `If-Match: *` is rejected:
+  the header must be the concrete quoted ETag from the read. `412 Precondition
+  Failed` and `409 ConditionalRequestConflict` both map to `409 { "error":
+  "conflict" }`, with no automatic retry and no re-signing against a newer ETag.
+- The server enforces `.m3u`, strict UTF-8 (`TextDecoder` with `fatal: true`) and
+  the 65,536-byte ceiling (reading the request stream with a hard cap), and it
+  refuses an empty body so a save cannot erase a playlist. Both backends
+  normalize the bucket and object key with the same rules the Worker adapter
+  uses, so a leading slash or backslash targets the same object and a `..` key
+  is a `400` instead of a different write. **New playlist** creates a file
+  containing `#EXTM3U\n` with `If-None-Match: *`, then opens it.
+- **Dirty guard**: closing with unsaved text asks first; Ctrl/Cmd+S saves. On a
+  `409` the editor keeps your text, says the playlist changed and offers
+  **Reload**; it never overwrites silently.
+- **Copy as M3U entry** appears only for MP3s inside `PLAYLIST_ROOT_PREFIX` and
+  copies the literal key with a leading slash (`/music/Artist/Album/01 - Song.mp3`),
+  preserving spaces, commas, apostrophes, `#` and `%`. Keys whose literal text
+  the player would reject or read differently (backslashes, empty/`.`/`..`
+  segments, encoded traversal) are not offered, so every copyable entry is
+  accepted by the resolver. If `/api/config` cannot be read the action stays
+  hidden instead of guessing a namespace.
+- Deep link: `/?bucket=<bucket>&key=<key>&edit=1` opens the editor for an existing
+  `.m3u` after the normal (authenticated) boot. The bucket must pass the existing
+  allow-list; a rejected or missing key shows a message and opens nothing.
+
+#### Repository-authoritative reconciliation
+
+The repository is authoritative for the curated playlists. S3 is the live,
+provisional copy:
+
+1. Edit the live playlist here.
+2. Download it from the audio-browser playlist page (original bytes, no rewrite).
+3. Replace the file in `chord-vault/playlists/`.
+4. Review the diff and commit.
+
+Until that commit the S3 copy may be overwritten by the next sync, and a newly
+created playlist only becomes authoritative once committed to
+`chord-vault/playlists/`. There is no automatic sync in either direction.
+
 ### Local development
 
 The Node backend remains the way to develop against S3 locally:
@@ -191,6 +248,11 @@ npm test
 `npm run test:cloudflare` runs the Worker tests with Node's built-in test runner.
 They generate their own RSA keypair and stub the JWKS endpoint, so they need no
 Cloudflare account, Access tenant, AWS credentials, or network.
+
+Set `PLAYLIST_ROOT_PREFIX` (default `music/`) in the environment before
+`npm start` to match the audio-browser deployment; the local `/api/config`
+serves it to the UI. A malformed value makes that endpoint return `503` and
+leaves the copy action hidden.
 
 To exercise the Worker itself:
 

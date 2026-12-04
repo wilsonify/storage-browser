@@ -10,6 +10,14 @@ import { getRawAsset, isSea } from "node:sea";
 import { AwsS3Ops } from "./s3-ops.mjs";
 import { OperationStore } from "./operations-store.mjs";
 import { OperationsWorker } from "./operations-worker.mjs";
+import {
+  MAX_PLAYLIST_BYTES,
+  configuredPlaylistRootPrefix,
+  decodePlaylistText,
+  isM3uKey,
+  playlistWriteCondition,
+} from "./playlist-root.mjs";
+import { validateBucketName, validateObjectKey } from "./cloudflare/s3-adapter.mjs";
 
 const PORT = Number.parseInt(process.env.S3_BROWSER_PORT || "3737", 10);
 const HOST = process.env.S3_BROWSER_HOST || "127.0.0.1";
@@ -89,7 +97,10 @@ export function createDependencies() {
 }
 
 function json(res, data, status = 200) {
-  res.writeHead(status, { "Content-Type": "application/json" });
+  res.writeHead(status, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "no-store",
+  });
   res.end(JSON.stringify(data));
 }
 
@@ -98,6 +109,27 @@ async function readBody(req) {
     const chunks = [];
     req.on("data", (c) => chunks.push(c));
     req.on("end", () => resolveBody(Buffer.concat(chunks).toString()));
+    req.on("error", rejectBody);
+  });
+}
+
+async function readBodyBytes(req, maxBytes = Number.POSITIVE_INFINITY) {
+  return new Promise((resolveBody, rejectBody) => {
+    const chunks = [];
+    let total = 0;
+    let tooLarge = false;
+    req.on("data", (chunk) => {
+      if (tooLarge) return;
+      total += chunk.length;
+      if (total > maxBytes) {
+        // Stop retaining bytes; keep draining so the response can be written.
+        tooLarge = true;
+        chunks.length = 0;
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => resolveBody(tooLarge ? null : Buffer.concat(chunks)));
     req.on("error", rejectBody);
   });
 }
@@ -115,6 +147,7 @@ export function createRequestHandler({
   operationWorker,
   loadIndex = loadIndexHtml,
   loadAsset = loadAssetBytes,
+  env = process.env,
   host = HOST,
   port = PORT,
 }) {
@@ -179,6 +212,110 @@ export function createRequestHandler({
       body.pipe(res);
     } catch (err) {
       json(res, { error: err.message }, 500);
+    }
+  }
+
+  /**
+   * Returns the canonical bucket/key the Worker adapter would use, or a 400.
+   * The normalized values are forwarded, so a leading slash or backslash can
+   * never make the local server write a different object than the Worker.
+   */
+  function playlistTarget(url) {
+    const bucket = url.searchParams.get("bucket");
+    const key = url.searchParams.get("key");
+    if (!bucket || !key) return { status: 400, error: "Missing bucket or key" };
+    try {
+      return { bucket: validateBucketName(bucket), key: validateObjectKey(key) };
+    } catch {
+      return { status: 400, error: "Invalid bucket or key" };
+    }
+  }
+
+  async function handleConfig(_req, res) {
+    try {
+      json(res, {
+        bucket: env.S3_BROWSER_BUCKET || "",
+        playlistRootPrefix: configuredPlaylistRootPrefix(env),
+        maxPlaylistBytes: MAX_PLAYLIST_BYTES,
+      });
+    } catch (error) {
+      json(res, { error: error.message }, 503);
+    }
+  }
+
+  async function handleGetPlaylist(_req, res, url) {
+    const target = playlistTarget(url);
+    if (target.error) return json(res, { error: target.error }, target.status);
+    const { bucket, key } = target;
+    if (!isM3uKey(key)) return json(res, { error: "Only .m3u playlists can be edited." }, 415);
+
+    try {
+      const object = await s3ops.getPlaylistObject(bucket, key, MAX_PLAYLIST_BYTES);
+      const text = decodePlaylistText(object.bytes);
+      if (text === null) return json(res, { error: "That playlist is not valid UTF-8." }, 415);
+
+      const headers = {
+        "Content-Type": "text/plain; charset=utf-8",
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+      };
+      if (object.etag) headers.ETag = object.etag;
+      res.writeHead(200, headers);
+      res.end(text);
+    } catch (error) {
+      const status = error?.$metadata?.httpStatusCode;
+      if (status === 404 || error?.name === "NoSuchKey" || error?.name === "NotFound") {
+        return json(res, { error: "That playlist does not exist." }, 404);
+      }
+      if (error?.name === "PayloadTooLargeError") return json(res, { error: error.message }, 413);
+      json(res, { error: error.message }, 500);
+    }
+  }
+
+  async function handlePutPlaylist(req, res, url) {
+    const target = playlistTarget(url);
+    if (target.error) return json(res, { error: target.error }, target.status);
+    const { bucket, key } = target;
+    if (!isM3uKey(key)) return json(res, { error: "Only .m3u playlists can be edited." }, 415);
+
+    const condition = playlistWriteCondition(req.headers["if-match"], req.headers["if-none-match"]);
+    if (condition.error) return json(res, { error: condition.error }, condition.status);
+
+    const declared = Number(req.headers["content-length"]);
+    if (Number.isFinite(declared) && declared > MAX_PLAYLIST_BYTES) {
+      return json(res, { error: `Playlists are limited to ${MAX_PLAYLIST_BYTES} bytes.` }, 413);
+    }
+
+    const bytes = await readBodyBytes(req, MAX_PLAYLIST_BYTES);
+    if (bytes === null) {
+      return json(res, { error: `Playlists are limited to ${MAX_PLAYLIST_BYTES} bytes.` }, 413);
+    }
+    const text = decodePlaylistText(bytes);
+    if (text === null) return json(res, { error: "That playlist is not valid UTF-8." }, 415);
+    if (text === "") return json(res, { error: "A playlist cannot be empty." }, 400);
+
+    try {
+      const reply = await s3ops.putPlaylistObject({
+        bucket,
+        key,
+        body: text,
+        contentType: "text/plain; charset=utf-8",
+        ifMatch: condition.ifMatch,
+        ifNoneMatch: condition.ifNoneMatch,
+      });
+      json(res, { etag: reply.etag }, 200);
+    } catch (error) {
+      const status = error?.$metadata?.httpStatusCode;
+      if (status === 412 || error?.name === "PreconditionFailed") {
+        return json(res, { error: "conflict", message: "This playlist changed since it was loaded." }, 409);
+      }
+      if (status === 409 || error?.name === "ConditionalRequestConflict") {
+        return json(res, { error: "conflict", message: "Another write to this playlist is in progress." }, 409);
+      }
+      if (status === 404 || error?.name === "NoSuchKey" || error?.name === "NotFound") {
+        return json(res, { error: "That playlist does not exist." }, 404);
+      }
+      json(res, { error: error.message }, 500);
     }
   }
 
@@ -395,6 +532,19 @@ export function createRequestHandler({
       return handleListObjects(req, res, decodeURIComponent(bucketMatch[1]), url);
     }
 
+    // API: public authoring configuration
+    if (path === "/api/config" && req.method === "GET") {
+      return handleConfig(req, res);
+    }
+
+    // API: playlist read/write (ETag from the same GET; conditional writes only)
+    if (path === "/api/playlist" && req.method === "GET") {
+      return handleGetPlaylist(req, res, url);
+    }
+    if (path === "/api/playlist" && req.method === "PUT") {
+      return handlePutPlaylist(req, res, url);
+    }
+
     // API: download object
     if (path === "/api/download" && req.method === "GET") {
       const bucket = url.searchParams.get("bucket");
@@ -451,6 +601,7 @@ export function createAppServer({
   operationWorker,
   loadIndex,
   loadAsset,
+  env = process.env,
   host = HOST,
   port = PORT,
   openBrowserImpl = openBrowser,
@@ -464,6 +615,7 @@ export function createAppServer({
     ...dependencies,
     loadIndex,
     loadAsset,
+    env,
     host,
     port,
   });

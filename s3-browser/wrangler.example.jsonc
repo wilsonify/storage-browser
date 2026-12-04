@@ -25,6 +25,10 @@
   "vars": {
     "S3_BROWSER_BUCKET": "your-bucket",
     "ALLOWED_BUCKETS": "your-bucket",
+    // Bucket-root namespace offered by "Copy as M3U entry" (`/music/...`).
+    // Must match the audio-browser deployment's PLAYLIST_ROOT_PREFIX; empty
+    // disables the copy action. Malformed values fail the config request.
+    "PLAYLIST_ROOT_PREFIX": "music/",
     // Set both before the first deployment; empty values make every API request
     // fail closed with 503. Values are public identifiers, not secrets.
     "ACCESS_TEAM_DOMAIN": "https://your-team.cloudflareaccess.com",

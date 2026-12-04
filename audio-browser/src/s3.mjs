@@ -11,15 +11,25 @@
 
 import { HeadObjectCommand, ListObjectsV2Command, S3Client } from "@aws-sdk/client-s3";
 import { isPlaylistName } from "./names.mjs";
+import { parsePlaylistRootPrefix } from "./playlist-format.mjs";
+import { sanitizePrefix, validateCursor, validateObjectKey } from "./keys.mjs";
 import { createPresigner } from "./presign/index.mjs";
+
+// Re-exported so every existing import path keeps working now that the pure
+// validators live in keys.mjs, free of the AWS SDK.
+export {
+  MAX_KEY_BYTES,
+  folderOf,
+  isDirectChildOf,
+  normalizeKey,
+  sanitizePrefix,
+  validateCursor,
+  validateObjectKey,
+} from "./keys.mjs";
 
 // Workers Free allows 50 subrequests per invocation. Requests here never need
 // more than 30, and keeping a lower ceiling makes the bound explicit in tests.
 export const MAX_SUBREQUESTS_PER_INVOCATION = 30;
-
-// S3's maximum object key is 1,024 bytes. The same ceiling is applied to keys
-// named by a playlist, so a resolved entry can never exceed what S3 accepts.
-export const MAX_KEY_BYTES = 1024;
 
 // A playlist is a small text file. The read is bounded before it is parsed, and
 // the extra byte is what proves an object is over the limit even when S3
@@ -54,6 +64,27 @@ export class MissingStorageConfigError extends Error {
   }
 }
 
+// Parsed once per isolate per configured value. A malformed prefix throws, and
+// the Worker turns that into a 503 configuration page instead of quietly
+// falling back to a different namespace.
+const playlistRootPrefixes = new Map();
+
+/**
+ * The bucket-root namespace playlist `/` entries may name. Empty disables the
+ * root form entirely. This is an application-level boundary: the Worker's IAM
+ * key may still reach more of the bucket than this prefix allows.
+ */
+export function getPlaylistRootPrefix(env) {
+  const raw = env?.PLAYLIST_ROOT_PREFIX;
+  const cacheKey = raw === undefined || raw === null ? "\u0000default" : raw;
+  if (typeof cacheKey === "string" && playlistRootPrefixes.has(cacheKey)) {
+    return playlistRootPrefixes.get(cacheKey);
+  }
+  const parsed = parsePlaylistRootPrefix(raw);
+  if (typeof cacheKey === "string") playlistRootPrefixes.set(cacheKey, parsed);
+  return parsed;
+}
+
 export class SubrequestBudget {
   constructor(limit = MAX_SUBREQUESTS_PER_INVOCATION) {
     this.limit = limit;
@@ -86,96 +117,6 @@ export function validateBucketName(value) {
   }
 
   return trimmed;
-}
-
-/**
- * Traversal is a property of a path segment, not of any two consecutive dots.
- * S3 keys such as `Live Sets/Chicago 8-12-06/Set...Two.MP3` are legal, are
- * listed by the bucket, and must stay openable, so only a segment that is
- * exactly `..` is refused.
- */
-function hasTraversalSegment(value) {
-  return value.split("/").some((segment) => segment === "..");
-}
-
-export function sanitizePrefix(value) {
-  if (value == null || value === "") return "";
-  const raw = String(value).replace(/\\/g, "/");
-
-  let start = 0;
-  while (start < raw.length && raw.charCodeAt(start) === 47) start += 1;
-
-  let end = raw.length;
-  while (end > start && raw.charCodeAt(end - 1) === 47) end -= 1;
-
-  const hadTrailingSlash = end < raw.length;
-  const trimmed = raw.slice(start, end);
-  const stripped = hadTrailingSlash && trimmed ? `${trimmed}/` : trimmed;
-  if (hasTraversalSegment(stripped)) {
-    throw new Error(`Invalid key: ${value}`);
-  }
-  if (stripped === ".") return "";
-  return stripped;
-}
-
-export function normalizeKey(value) {
-  if (value == null) {
-    throw new Error("Invalid key: missing value");
-  }
-
-  const normalized = String(value).replace(/\\/g, "/");
-  if (hasTraversalSegment(normalized)) {
-    throw new Error(`Invalid key: ${value}`);
-  }
-
-  const withoutLeadingSlash = normalized.replace(/^\/+/, "");
-  if (!withoutLeadingSlash || withoutLeadingSlash.includes("\0")) {
-    throw new Error(`Invalid key: ${value}`);
-  }
-
-  return withoutLeadingSlash;
-}
-
-export function validateObjectKey(value) {
-  const key = normalizeKey(value);
-  if (key.startsWith("/") || key.includes("//")) {
-    throw new Error(`Invalid key: ${value}`);
-  }
-  return key;
-}
-
-/** The folder a key lives in, with its trailing slash; `""` at the bucket root. */
-export function folderOf(key) {
-  const text = String(key ?? "");
-  const slash = text.lastIndexOf("/");
-  return slash === -1 ? "" : text.slice(0, slash + 1);
-}
-
-/** True when `key` is a file directly inside `prefix`, not in a subfolder. */
-export function isDirectChildOf(key, prefix = "") {
-  const folder = prefix && !prefix.endsWith("/") ? `${prefix}/` : prefix;
-  return folderOf(key) === folder;
-}
-
-/**
- * Validates a keyset pagination cursor. A cursor is a full object key (or a
- * common prefix) from the previous page, so it must live inside the prefix the
- * request is allowed to list; otherwise a caller could jump elsewhere.
- */
-export function validateCursor(value, prefix = "") {
-  if (typeof value !== "string" || !value) {
-    throw new Error("Invalid cursor: missing value");
-  }
-  const normalized = value.replace(/\\/g, "/");
-  if (hasTraversalSegment(normalized) || normalized.includes("\0")) {
-    throw new Error("Invalid cursor: rejected characters");
-  }
-  const cursor = normalized.replace(/^\/+/, "");
-  if (!cursor) throw new Error("Invalid cursor: missing value");
-  if (prefix && !cursor.startsWith(prefix)) {
-    throw new Error("Invalid cursor: outside the requested prefix");
-  }
-  return cursor;
 }
 
 export function parseAllowedBuckets(envValue) {

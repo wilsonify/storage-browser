@@ -27,6 +27,7 @@ import {
   folderOf,
   getDefaultBucket,
   getEndpoint,
+  getPlaylistRootPrefix,
   isDirectChildOf,
   sanitizePrefix,
   validateObjectKey,
@@ -44,6 +45,7 @@ import {
   parsePageSize,
   parsePresignTtl,
   parseTrackParams,
+  playlistDownloadHref,
   playlistHref,
   sortTracks,
   trackHref,
@@ -51,6 +53,7 @@ import {
 import {
   PlaylistEncodingError,
   PlaylistError,
+  PlaylistRootPrefixError,
   decodePlaylistBytes,
   formatDuration,
   resolvePlaylist,
@@ -68,8 +71,9 @@ import {
 } from "./html.mjs";
 
 const MAX_DIAGNOSTIC_NAME = 80;
-const STATIC_ASSETS = new Set(["/styles.css", "/player.js", "/player-state.mjs"]);
+const STATIC_ASSETS = new Set(["/styles.css", "/player.js", "/player-state.mjs", "/playlist.js"]);
 const PAGE_PATHS = new Set(["/", "/browse", "/track", "/playlist"]);
+const FILE_PATHS = new Set(["/download-playlist"]);
 const API_PATHS = new Set(["/api/play"]);
 
 export class DevelopmentAuthError extends Error {
@@ -235,20 +239,21 @@ function logFailure(error) {
 }
 
 /** One read/decode/resolve path, shared by the page, the API and summaries. */
-async function loadPlaylist(adapter, playlistKey, budget) {
+async function loadPlaylist(adapter, playlistKey, budget, rootPrefix) {
   const object = await adapter.readPlaylistObject(playlistKey, budget);
   if (!object.exists) return { object, playlist: null };
   const playlist = resolvePlaylist({
     playlistKey,
     text: decodePlaylistBytes(object.bytes),
     fallbackName: displayTitle(playlistKey.split("/").pop()),
+    rootPrefix,
   });
   return { object, playlist };
 }
 
 /** Reads and resolves one playlist for callers that require it to exist. */
-async function readPlaylist(adapter, playlistKey, budget) {
-  const { playlist } = await loadPlaylist(adapter, playlistKey, budget);
+async function readPlaylist(adapter, playlistKey, budget, rootPrefix) {
+  const { playlist } = await loadPlaylist(adapter, playlistKey, budget, rootPrefix);
   if (!playlist) throw new PlaylistReadError("That playlist is no longer available.");
   return { playlist };
 }
@@ -272,15 +277,16 @@ function playlistFailure(error) {
 async function renderPlayUrl({ env, url, getAdapter, getPresigner, now }) {
   const { key, playlistKey } = parsePlayParams(url.searchParams);
 
-  // A playlist entry is authorized by exact membership, read again server-side.
-  // The caller cannot name a different base folder: the playlist's own parent
-  // is the only base the resolver uses.
+  // A playlist entry is authorized by exact membership, read again server-side
+  // with the same resolver and the same PLAYLIST_ROOT_PREFIX the page used, so
+  // a `/music/...` entry means exactly what the queue said it means.
   if (playlistKey) {
     try {
       const { playlist } = await readPlaylist(
         getAdapter(),
         playlistKey,
         new SubrequestBudget(MAX_SUBREQUESTS_PER_INVOCATION),
+        getPlaylistRootPrefix(env),
       );
       if (!playlist.valid.some((entry) => entry.key === key)) {
         throw new InvalidPlayRequestError("That track is not an entry in this playlist.");
@@ -330,6 +336,15 @@ function errorResponse(error) {
       title: "Object storage is not configured",
       message: "This deployment has no working S3 credentials or bucket setting.",
       hint: "Set AUDIO_BROWSER_BUCKET, AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY for the Worker.",
+    });
+  }
+
+  if (error instanceof PlaylistRootPrefixError) {
+    logFailure(error);
+    return errorPage({
+      status: 503,
+      title: "This deployment's playlist root is misconfigured",
+      message: "PLAYLIST_ROOT_PREFIX must be empty or a plain segment/.../ prefix with a trailing slash.",
     });
   }
 
@@ -422,6 +437,7 @@ function playlistCountLabel(playlist) {
 async function renderBrowse({ env, url, getAdapter }) {
   const pageSize = parsePageSize(env.PAGE_SIZE);
   const params = parseBrowseParams(url.searchParams, { pageSize });
+  const rootPrefix = getPlaylistRootPrefix(env);
 
   // Validation above runs before any credential or storage object exists, so a
   // malformed request never constructs an S3 client.
@@ -449,7 +465,7 @@ async function renderBrowse({ env, url, getAdapter }) {
       continue;
     }
     try {
-      const { playlist } = await readPlaylist(adapter, file.key, budget);
+      const { playlist } = await readPlaylist(adapter, file.key, budget, rootPrefix);
       playlists.push({ name: playlist.name, fileName: file.name, href, countLabel: playlistCountLabel(playlist) });
     } catch {
       playlists.push({ name: displayTitle(file.name), fileName: file.name, href, countLabel: "Entry count unavailable" });
@@ -665,7 +681,8 @@ async function renderTrack({ env, url, getAdapter, getPresigner, now }) {
   return { html, status: head.inaccessible ? 403 : 200 };
 }
 
-async function renderPlaylist({ url, getAdapter }) {
+async function renderPlaylist({ env, url, getAdapter }) {
+  const rootPrefix = getPlaylistRootPrefix(env);
   let params;
   try {
     params = parsePlaylistPageParams(url.searchParams);
@@ -687,7 +704,7 @@ async function renderPlaylist({ url, getAdapter }) {
 
   let loaded;
   try {
-    loaded = await loadPlaylist(adapter, params.key, budget);
+    loaded = await loadPlaylist(adapter, params.key, budget, rootPrefix);
   } catch (error) {
     const status = error?.$metadata?.httpStatusCode;
     if (status === 403 || status === 401) {
@@ -749,9 +766,11 @@ async function renderPlaylist({ url, getAdapter }) {
       { label: playlist.name },
     ],
     backHref,
+    downloadHref: playlistDownloadHref(params.key, { prefix: params.prefix }),
     fileName: params.key.split("/").pop(),
     fileSizeLabel: formatBytes(object.size),
     sourceCount: playlist.sourceCount,
+    sourcePaths: playlist.entries.map((entry) => entry.path),
     queuedCount: playlist.valid.length,
     invalidCount: playlist.invalid.length,
     queue,
@@ -761,6 +780,64 @@ async function renderPlaylist({ url, getAdapter }) {
   });
 
   return { html, status: 200 };
+}
+
+/**
+ * Serves the playlist file exactly as stored, as an attachment. The bytes are
+ * the bounded playlist read used everywhere else: one ranged GET, no HEAD, no
+ * presigned URL in the page, and no rewriting of line endings or formatting.
+ */
+async function renderPlaylistDownload({ url, getAdapter }) {
+  let params;
+  try {
+    params = parsePlaylistPageParams(url.searchParams);
+  } catch (error) {
+    if (error instanceof InvalidPlayRequestError) {
+      return errorPage({
+        status: 400,
+        title: "Invalid playlist request",
+        message: error.message,
+        hint: "Playlist keys and prefixes are validated before any storage call.",
+      });
+    }
+    throw error;
+  }
+
+  const adapter = getAdapter();
+  const budget = new SubrequestBudget(MAX_SUBREQUESTS_PER_INVOCATION);
+  let object;
+  try {
+    object = await adapter.readPlaylistObject(params.key, budget);
+  } catch (error) {
+    if (error instanceof PlaylistTooLargeError) {
+      return errorPage({ status: 413, title: "This playlist is too large", message: error.message });
+    }
+    if (error instanceof PlaylistReadError) {
+      return errorPage({ status: 400, title: "This playlist could not be read", message: error.message });
+    }
+    throw error;
+  }
+
+  if (!object.exists) {
+    return errorPage({ status: 404, title: "Playlist not found", message: "That playlist does not exist in this bucket." });
+  }
+
+  const fileName = params.key.split("/").pop() || "playlist.m3u";
+  const asciiName = fileName.replace(/[^\x20-\x7e]/g, "_").replace(/["\\]/g, "_");
+  const encodedName = encodeURIComponent(fileName).replace(/['()*]/g, (character) => `%${character.charCodeAt(0).toString(16).toUpperCase()}`);
+
+  return new Response(object.bytes, {
+    status: 200,
+    headers: {
+      // The original bytes; the download never re-encodes or normalizes the file.
+      "Content-Type": "text/plain; charset=utf-8",
+      "Content-Length": String(object.bytes.length),
+      "Content-Disposition": `attachment; filename="${asciiName}"; filename*=UTF-8''${encodedName}`,
+      "Cache-Control": "no-store",
+      "Referrer-Policy": "no-referrer",
+      "X-Content-Type-Options": "nosniff",
+    },
+  });
 }
 
 export function createHandler({
@@ -775,7 +852,7 @@ export function createHandler({
 
     if (path === "/api/health") return json({ ok: true });
 
-    if (!PAGE_PATHS.has(path) && !STATIC_ASSETS.has(path) && !API_PATHS.has(path)) {
+    if (!PAGE_PATHS.has(path) && !FILE_PATHS.has(path) && !STATIC_ASSETS.has(path) && !API_PATHS.has(path)) {
       return errorPage({
         status: 404,
         title: "Not found",
@@ -818,6 +895,10 @@ export function createHandler({
         return await renderPlayUrl({ env, url, getAdapter, getPresigner, now });
       } catch (error) {
         if (error instanceof InvalidPlayRequestError) return json({ error: error.message }, 400, { "Referrer-Policy": "no-referrer" });
+        if (error instanceof PlaylistRootPrefixError) {
+          logFailure(error);
+          return json({ error: "This deployment's playlist root is misconfigured." }, 503);
+        }
         if (error instanceof BudgetExhaustedError) return json({ error: "The request needed too many storage calls." }, 503);
         if (error instanceof MissingStorageConfigError) return json({ error: "Object storage is not configured." }, 503);
         throw error;
@@ -825,8 +906,12 @@ export function createHandler({
     }
 
     if (path === "/playlist") {
-      const rendered = await renderPlaylist({ url, getAdapter });
+      const rendered = await renderPlaylist({ env, url, getAdapter });
       return htmlResponse(rendered.html, rendered.status);
+    }
+
+    if (path === "/download-playlist") {
+      return await renderPlaylistDownload({ url, getAdapter });
     }
 
     if (path === "/track") {

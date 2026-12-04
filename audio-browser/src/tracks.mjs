@@ -319,6 +319,17 @@ export function playlistHref(key, params = {}) {
   return `/playlist?${searchParams.toString()}`;
 }
 
+/**
+ * The playlist download is an authenticated Worker response, never a presigned
+ * S3 URL: the page must not carry a bearer credential for the object.
+ */
+export function playlistDownloadHref(key, params = {}) {
+  const searchParams = new URLSearchParams();
+  searchParams.set("key", key);
+  searchParams.set("prefix", params.prefix || "");
+  return `/download-playlist?${searchParams.toString()}`;
+}
+
 export function describeSortLabel(sort, order) {
   const field = sort === "modified" ? "modification time" : sort === "size" ? "size" : "filename";
   return `${field} (${order === "desc" ? "descending" : "ascending"})`;

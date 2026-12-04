@@ -734,6 +734,19 @@ select {
   margin-top: 22px;
 }
 
+.playlist-entry-key {
+  display: block;
+  margin-top: 2px;
+  font-size: 0.72rem;
+  opacity: 0.72;
+  overflow-wrap: anywhere;
+}
+
+.copy-status {
+  min-height: 1.2em;
+  margin: 6px 0 0;
+}
+
 /* ------------------------------------------------------------ responsive -- */
 
 @media (max-width: 780px) {

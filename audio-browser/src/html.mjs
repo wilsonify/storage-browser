@@ -54,7 +54,7 @@ export function formatShortDate(value) {
   return `${date.getUTCDate()} ${MONTH_NAMES[date.getUTCMonth()]} ${date.getUTCFullYear()}`;
 }
 
-function layout({ title, body }) {
+function layout({ title, body, scripts = ["/player.js"] }) {
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -68,7 +68,7 @@ function layout({ title, body }) {
 <body>
 <a class="skip-link" href="#main">Skip to content</a>
 ${body}
-<script type="module" src="/player.js"></script>
+${scripts.map((src) => `<script type="module" src="${escapeHtml(src)}"></script>`).join("\n")}
 </body>
 </html>
 `;
@@ -306,13 +306,14 @@ ${objectSection}
 
 function playlistQueueRow(entry) {
   const meta = entry.durationLabel ? `${entry.path} · ${entry.durationLabel}` : entry.path;
-  return `<li class="track-row" data-playlist-entry>
+  return `<li class="track-row" data-playlist-entry data-entry-path="${escapeHtml(entry.path)}">
 <button class="track-play" type="button" hidden aria-pressed="false" aria-label="Play ${escapeHtml(entry.title)}" data-play-key="${escapeHtml(entry.key)}"><span class="track-play-glyph" aria-hidden="true">▶</span></button>
 <span class="track-index" aria-hidden="true">${entry.position}</span>
 <a class="track" href="${escapeHtml(entry.href)}">
 <span class="track-text">
 <span class="track-title" title="${escapeHtml(entry.path)}">${escapeHtml(entry.title)}</span>
 <span class="track-meta">${escapeHtml(meta)}</span>
+<code class="playlist-entry-key">${escapeHtml(entry.key)}</code>
 </span>
 </a></li>`;
 }
@@ -353,23 +354,30 @@ export function renderPlaylistPage(model) {
     ? `<button class="button-primary" type="button" data-play-playlist aria-controls="now-playing" hidden>Play playlist</button>`
     : "";
 
+  // The download is the original file from the Worker, not a signed S3 URL, and
+  // the copy control is revealed by playlist.js so it is never a dead button.
+  const actions = `<div class="playlist-actions">
+${playAll}
+<a class="button" href="${escapeHtml(model.downloadHref)}">Download playlist</a>
+<button class="button" type="button" data-copy-playlist-paths data-copy-paths="${escapeHtml(JSON.stringify(model.sourcePaths))}" hidden>Copy all paths</button>
+<a class="track-back" href="${escapeHtml(model.backHref)}">Back to the folder</a>
+</div>
+<p class="copy-status muted small" role="status" aria-live="polite" data-copy-status></p>`;
+
   const body = `${header(model.crumbs)}
 <main class="playlist-page" id="main">
 <h1 class="page-title">${escapeHtml(model.title)}</h1>
 <p class="playlist-file muted small">Playlist: ${escapeHtml(model.fileName)}${model.fileSizeLabel ? ` · ${escapeHtml(model.fileSizeLabel)}` : ""}</p>
 <p class="playlist-counts">${escapeHtml(counts.join(" · "))}</p>
 <p class="notice">Entries play in the order listed in the file. Playback is tied to this page; opening another page stops it. Queued entries are resolved from the file, and S3 is asked for each object only when it plays, so a missing object fails at that point rather than before.</p>
-<div class="playlist-actions">
-${playAll}
-<a class="track-back" href="${escapeHtml(model.backHref)}">Back to the folder</a>
-</div>
+${actions}
 ${queue}
 ${empty}
 ${playlistInvalidSection(model.invalid)}
 </main>
 ${model.queue.length ? nowPlayingBar({ playPrefix: model.playPrefix, playlistKey: model.playlistKey }) : ""}`;
 
-  return layout({ title: model.title, body });
+  return layout({ title: model.title, body, scripts: ["/player.js", "/playlist.js"] });
 }
 
 export function renderErrorPage({ status, title, message, hint = "", backHref = "/browse", backLabel = "Back to the tracks" }) {

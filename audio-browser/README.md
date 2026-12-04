@@ -21,10 +21,11 @@ passes through the Worker.
   the TTL still works) and returns it with `no-store`. The title still links to
   the detail page
 - Playlists: a folder page lists its `.m3u` files, a playlist page shows the
-  resolved queue, and one click plays it in file order. `#PLAYLIST:` names,
-  `#EXTINF` titles/durations, nested relative entries, duplicates and
-  per-entry invalid lines are all preserved and explained; see **Playlists**
-  below
+  resolved queue (with each entry's resolved key), and one click plays it in
+  file order. `#PLAYLIST:` names, `#EXTINF` titles/durations, nested relative
+  entries, bucket-root `/music/...` entries, duplicates and per-entry invalid
+  lines are all preserved and explained; a playlist can also be downloaded as
+  the original file or have its paths copied in order; see **Playlists** below
 - Continuous play as a progressive enhancement: when a track ends, the next
   track loads — on the detail page by navigating, in the list by playing the next
   row. Without JavaScript the detail page still plays and all list rows still
@@ -68,18 +69,57 @@ Supported syntax:
   segment that looks like a URL scheme or drive (`Track: Live.mp3`,
   `C:music.mp3`) is refused as external; a nested `Disc/Track: Live.mp3` is
   allowed
+- Bucket-root paths, written with one leading slash:
+  `/music/Artist/Album/01 - Song.mp3`. The leading `/` means **from the bucket
+  root**, not a filesystem absolute path and not a URL. Such an entry must stay
+  inside the configured `PLAYLIST_ROOT_PREFIX` (default `music/`), on a segment
+  boundary, so a playlist stored in `playlists/` can name tracks across the
+  library without being able to sign the rest of the bucket. Location-
+  independent only within this bucket's own key layout
 - Paths are kept literally: surrounding whitespace and `%` are part of the key,
   never trimmed or URL-decoded
 
-The file's own folder is the only allowed base. An entry is invalid — listed in
-a separate disclosure, not silently dropped — when it is absolute, UNC,
+Relative entries bind to the playlist's own folder; bucket-root entries bind to
+the bucket root. An entry is invalid — listed in a separate disclosure, not
+silently dropped — when it is outside the permitted namespace, UNC,
 drive-relative, a URL, has a control character or a `..`/empty/`.` segment, has
-encoded traversal, is not an MP3 path relative to that folder, or resolves past
-S3's 1,024-byte key limit. Any `#EXT-X-` tag rejects the whole file as HLS. The
-read is capped at 64 KiB and 500 entries, and only 200/206 responses are
-accepted; an oversized or encoded response is rejected. A ranged GET of a
+encoded traversal (including an encoded leading slash), is not an MP3, or
+resolves past S3's 1,024-byte key limit. Any `#EXT-X-` tag rejects the whole file
+as HLS. The read is capped at 64 KiB and 500 entries, and only 200/206 responses
+are accepted; an oversized or encoded response is rejected. A ranged GET of a
 zero-byte object returns `416` with `Content-Range: bytes */0`, which is treated
 as a valid empty playlist rather than a storage failure.
+
+`PLAYLIST_ROOT_PREFIX` is validated as configuration, never repaired: an empty
+value disables bucket-root entries, and a malformed value (leading slash,
+backslash, missing trailing slash, empty/`.`/`..` segment) fails closed with a
+503 instead of silently using a different namespace. It is an application-level
+boundary; the Worker's IAM key may still reach more of the bucket than this
+prefix allows.
+
+A playlist page also offers **Download playlist**, which streams the original
+bytes back through the Worker as an attachment — never a presigned URL, and
+never a rewrite of line endings or formatting — and **Copy all paths**, which
+copies the source path lines in file order.
+
+### Authoring and the authoritative copy
+
+The repository is authoritative for the curated playlists. Authoring happens in
+the sibling `s3-browser` app (which offers *Copy as M3U entry* for MP3s inside
+this deployment's `PLAYLIST_ROOT_PREFIX` and edits `.m3u` files in place). A save
+there writes the bucket copy, which is **provisional** until it is committed
+here:
+
+1. Edit the live playlist in `s3-browser`.
+2. Download it from its playlist page here (original bytes; no rewrite).
+3. Replace the file in `chord-vault/playlists/`.
+4. Review the diff and commit.
+
+Until that commit the S3 object may be overwritten by the next sync. A newly
+created playlist starts life in the bucket and only becomes authoritative once
+it is committed to `chord-vault/playlists/`. Neither app syncs automatically; a
+future offline builder/validator will consume `src/playlist-format.mjs` rather
+than duplicate this resolver.
 
 The queue counts **source path lines**, **resolved MP3 entries** and **invalid
 entries** separately. A queued entry is not checked for existence: S3 is asked
@@ -143,6 +183,7 @@ request fail with a validation error).
 | `S3_ENDPOINT` | Optional S3-compatible endpoint; path-style requests are used when set. |
 | `PAGE_SIZE` | Tracks per page, default 24, clamped to 6..120. |
 | `PRESIGN_TTL_SECONDS` | Lifetime of a playback/download URL, default 3600, clamped to 60..604800 (S3's maximum). |
+| `PLAYLIST_ROOT_PREFIX` | Bucket-root namespace that `/music/...` playlist entries may name. Default `music/`; empty disables bucket-root entries. Malformed values fail closed. |
 | `ACCESS_TEAM_DOMAIN` | Your Access team domain. Empty fails closed with 503. |
 | `ACCESS_AUD` | The Access application's AUD tag. Empty fails closed with 503. |
 
@@ -400,14 +441,17 @@ Phase 2 scaffolding — an audio page needs none of it.
 - **List playback needs JavaScript.** The play controls are hidden until the
   script reveals them; every row is still a link to the detail page (including
   every playlist queue row), which works without it.
-- **A playlist queue is resolved, not verified.** Entry counts and positions do
-  not check that each object exists; a missing object is discovered when it
+- **A playlist queue is resolved, not verified.** Entry counts and positions
+  do not check that each object exists; a missing object is discovered when it
   plays, and the file's order and duplicates are kept. Playlists are plain
-  `.m3u` only: HLS/`.m3u8`, absolute or URL entries, and entries that leave the
-  playlist's folder are refused or listed as invalid. The file is limited to
-  64 KiB and 500 entries, and entry keys to S3's 1,024 bytes; a zero-byte file
-  is a valid empty playlist. Only the first three
-  playlist counts on a folder page are read; the rest say so.
+  `.m3u` only: HLS/`.m3u8`, URL entries, encoded traversal and entries outside
+  the playlist's folder or the configured root prefix are refused or listed as
+  invalid. The file is limited to 64 KiB and 500 entries, and entry keys to
+  S3's 1,024 bytes; a zero-byte file is a valid empty playlist. Only the first
+  three playlist counts on a folder page are read; the rest say so.
+- **Bucket-root entries are a namespace rule, not an IAM rule.** They widen what
+  a playlist may name from its own folder to any MP3 under
+  `PLAYLIST_ROOT_PREFIX`; the Worker's credentials are not narrowed by it.
 - **No ID3 tag parsing.** Titles come from file names or playlist `#EXTINF`
   metadata, and a playlist's stated duration is shown as the file's own claim;
   the browser's decoder is the authority once a track loads.

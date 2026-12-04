@@ -5,6 +5,13 @@ import {
   SubrequestBudget,
 } from "./s3-adapter.mjs";
 import { authenticate } from "./auth.mjs";
+import {
+  MAX_PLAYLIST_BYTES,
+  configuredPlaylistRootPrefix,
+  decodePlaylistText,
+  isM3uKey,
+  playlistWriteCondition,
+} from "../playlist-root.mjs";
 
 const operationMap = new Map();
 const TERMINAL_STATUSES = new Set(["completed", "completed_with_errors", "failed", "cancelled"]);
@@ -24,6 +31,47 @@ function json(data, status = 200, extraHeaders = {}) {
       ...extraHeaders,
     },
   });
+}
+
+/**
+ * Reads at most `maxBytes` from a request body, cancelling the stream once the
+ * ceiling is passed. Returns `null` when the body is too large, so a chunked
+ * upload cannot make the Worker buffer a whole object before its 413.
+ */
+async function readAtMostFromRequest(request, maxBytes) {
+  const body = request.body;
+  if (!body) return new Uint8Array(0);
+
+  const reader = body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const chunk = value instanceof Uint8Array ? value : new Uint8Array(value);
+      total += chunk.length;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        return null;
+      }
+      chunks.push(chunk);
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // A cancelled reader may already be released.
+    }
+  }
+
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.length;
+  }
+  return bytes;
 }
 
 function configuredOrigins(env) {
@@ -50,7 +98,7 @@ function withCors(request, env, response) {
   if (allowedOrigin) {
     headers.set("Access-Control-Allow-Origin", allowedOrigin);
     headers.set("Access-Control-Allow-Methods", "GET, POST, PUT, OPTIONS");
-    headers.set("Access-Control-Allow-Headers", "Content-Type");
+    headers.set("Access-Control-Allow-Headers", "Content-Type, If-Match, If-None-Match");
     headers.set("Access-Control-Allow-Credentials", "true");
   }
 
@@ -71,7 +119,7 @@ function preflight(request, env) {
   if (allowedOrigin) {
     headers.set("Access-Control-Allow-Origin", allowedOrigin);
     headers.set("Access-Control-Allow-Methods", "GET, POST, PUT, OPTIONS");
-    headers.set("Access-Control-Allow-Headers", "Content-Type");
+    headers.set("Access-Control-Allow-Headers", "Content-Type, If-Match, If-None-Match");
     headers.set("Access-Control-Max-Age", "600");
   }
 
@@ -123,6 +171,9 @@ function errorResponse(error) {
   }
   if (error?.name === "PayloadTooLargeError") {
     return json({ error: message }, 413);
+  }
+  if (/^Invalid PLAYLIST_ROOT_PREFIX/.test(message)) {
+    return json({ error: message }, 503);
   }
 
   // Unknown failures keep an opaque client body, but the logs must identify them:
@@ -589,6 +640,97 @@ async function handleApi(request, env, ctx, path, url, createAdapter) {
     return adapter;
   };
 
+  if (path === "/api/config" && request.method === "GET") {
+    // Public configuration the UI needs to decide whether a copy action is
+    // legitimate. The prefix is an authoring hint, never an authorization rule.
+    return json({
+      bucket: env.S3_BROWSER_BUCKET || "",
+      playlistRootPrefix: configuredPlaylistRootPrefix(env),
+      maxPlaylistBytes: MAX_PLAYLIST_BYTES,
+    });
+  }
+
+  if (path === "/api/playlist" && request.method === "GET") {
+    const bucket = url.searchParams.get("bucket");
+    const key = url.searchParams.get("key");
+    if (!bucket || !key) return json({ error: "Missing bucket or key" }, 400);
+    if (!isM3uKey(key)) return json({ error: "Only .m3u playlists can be edited." }, 415);
+
+    let object;
+    try {
+      object = await getAdapter().getPlaylistObject(bucket, key, MAX_PLAYLIST_BYTES);
+    } catch (error) {
+      const status = error?.$metadata?.httpStatusCode;
+      if (status === 404 || error?.name === "NoSuchKey" || error?.name === "NotFound") {
+        return json({ error: "That playlist does not exist." }, 404);
+      }
+      if (error?.name === "PayloadTooLargeError") return json({ error: error.message }, 413);
+      throw error;
+    }
+
+    const text = decodePlaylistText(object.bytes);
+    if (text === null) return json({ error: "That playlist is not valid UTF-8." }, 415);
+
+    const headers = new Headers({
+      "Content-Type": "text/plain; charset=utf-8",
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
+    });
+    // The ETag describes exactly these bytes: it comes from the same GetObject.
+    if (object.etag) headers.set("ETag", object.etag);
+    return new Response(text, { status: 200, headers });
+  }
+
+  if (path === "/api/playlist" && request.method === "PUT") {
+    const bucket = url.searchParams.get("bucket");
+    const key = url.searchParams.get("key");
+    if (!bucket || !key) return json({ error: "Missing bucket or key" }, 400);
+    if (!isM3uKey(key)) return json({ error: "Only .m3u playlists can be edited." }, 415);
+
+    const condition = playlistWriteCondition(
+      request.headers.get("If-Match"),
+      request.headers.get("If-None-Match"),
+    );
+    if (condition.error) return json({ error: condition.error }, condition.status);
+
+    const declared = Number(request.headers.get("Content-Length"));
+    if (Number.isFinite(declared) && declared > MAX_PLAYLIST_BYTES) {
+      return json({ error: `Playlists are limited to ${MAX_PLAYLIST_BYTES} bytes.` }, 413);
+    }
+
+    const bytes = await readAtMostFromRequest(request, MAX_PLAYLIST_BYTES);
+    if (bytes === null) {
+      return json({ error: `Playlists are limited to ${MAX_PLAYLIST_BYTES} bytes.` }, 413);
+    }
+    const text = decodePlaylistText(bytes);
+    if (text === null) return json({ error: "That playlist is not valid UTF-8." }, 415);
+    if (text === "") return json({ error: "A playlist cannot be empty." }, 400);
+
+    try {
+      const reply = await getAdapter().putPlaylistObject({
+        bucket,
+        key,
+        body: text,
+        contentType: "text/plain; charset=utf-8",
+        ifMatch: condition.ifMatch,
+        ifNoneMatch: condition.ifNoneMatch,
+      });
+      return json({ etag: reply.etag }, 200, reply.etag ? { ETag: reply.etag } : {});
+    } catch (error) {
+      const status = error?.$metadata?.httpStatusCode;
+      if (status === 412 || error?.name === "PreconditionFailed") {
+        return json({ error: "conflict", message: "This playlist changed since it was loaded." }, 409);
+      }
+      if (status === 409 || error?.name === "ConditionalRequestConflict") {
+        return json({ error: "conflict", message: "Another write to this playlist is in progress." }, 409);
+      }
+      if (status === 404 || error?.name === "NoSuchKey" || error?.name === "NotFound") {
+        return json({ error: "That playlist does not exist." }, 404);
+      }
+      throw error;
+    }
+  }
+
   if (path === "/api/buckets" && request.method === "GET") {
     const buckets = await getAdapter().listBuckets();
     return json(buckets);
@@ -654,6 +796,7 @@ async function handleApi(request, env, ctx, path, url, createAdapter) {
         "Content-Type": head.ContentType || contentTypeMap[ext] || "application/octet-stream",
         "Content-Disposition": `${disposition}; filename="${asciiFileName}"; filename*=UTF-8''${encodedFileName}`,
         "Cache-Control": "private, no-store",
+        ...(head.ETag ? { ETag: head.ETag } : {}),
       },
     });
   }

@@ -14,6 +14,52 @@ import {
 export const MAX_SUBREQUESTS_PER_INVOCATION = 30;
 export const DELETE_BATCH_SIZE = 100;
 
+/**
+ * Reads a streamed object body without ever buffering more than `maxBytes`.
+ * The reader is cancelled as soon as the limit is passed, so a missing or
+ * lying Content-Length cannot make the Worker allocate a whole object.
+ */
+async function readAtMost(body, maxBytes) {
+  const stream = typeof body?.transformToWebStream === "function" ? body.transformToWebStream() : body;
+  if (!stream || typeof stream.getReader !== "function") {
+    throw new Error("The object body is not a readable stream.");
+  }
+
+  const reader = stream.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const chunk = value instanceof Uint8Array ? value : new Uint8Array(value);
+      const room = maxBytes + 1 - total;
+      if (chunk.length >= room) {
+        chunks.push(chunk.subarray(0, room));
+        total += room;
+        await reader.cancel().catch(() => {});
+        break;
+      }
+      chunks.push(chunk);
+      total += chunk.length;
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // A cancelled reader may already be released.
+    }
+  }
+
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.length;
+  }
+  return bytes;
+}
+
 export class BudgetExhaustedError extends Error {
   constructor() {
     super("Subrequest budget exhausted");
@@ -257,17 +303,83 @@ export class AwsS3WorkerAdapter {
     };
   }
 
+  /**
+   * One GetObject for a playlist: the bytes and the ETag come from the same
+   * response, so a concurrent write cannot make the editor save against an
+   * ETag that describes different content. Oversized objects are refused from
+   * ContentLength and again from the streamed body.
+   */
+  async getPlaylistObject(bucket, key, maxBytes) {
+    const safeBucket = this.resolveBucket(bucket);
+    const safeKey = validateObjectKey(key);
+
+    const response = await this.send(new GetObjectCommand({ Bucket: safeBucket, Key: safeKey }));
+    const declared = Number(response.ContentLength);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      try {
+        await response.Body?.cancel?.();
+      } catch {
+        // The body is discarded; a failed cancel must not change the result.
+      }
+      const error = new Error(`Playlists are limited to ${maxBytes} bytes.`);
+      error.name = "PayloadTooLargeError";
+      throw error;
+    }
+
+    const bytes = await readAtMost(response.Body, maxBytes);
+    if (bytes.length > maxBytes) {
+      const error = new Error(`Playlists are limited to ${maxBytes} bytes.`);
+      error.name = "PayloadTooLargeError";
+      throw error;
+    }
+
+    return {
+      bucket: safeBucket,
+      key: safeKey,
+      bytes,
+      etag: response.ETag || null,
+      lastModified: response.LastModified ? new Date(response.LastModified).toISOString() : null,
+    };
+  }
+
+  /**
+   * Writes a playlist with an S3 conditional-write precondition. `IfMatch` is
+   * the ETag read from the same GET the editor loaded; `IfNoneMatch: "*"`
+   * creates only when the key does not exist. There is no unconditional path.
+   */
+  async putPlaylistObject({ bucket, key, body, contentType, ifMatch, ifNoneMatch }) {
+    const safeBucket = this.resolveBucket(bucket);
+    const safeKey = validateObjectKey(key);
+
+    const response = await this.send(new PutObjectCommand({
+      Bucket: safeBucket,
+      Key: safeKey,
+      Body: body,
+      ContentType: contentType || "text/plain; charset=utf-8",
+      IfMatch: ifMatch || undefined,
+      IfNoneMatch: ifNoneMatch || undefined,
+    }));
+
+    return { bucket: safeBucket, key: safeKey, etag: response.ETag || null };
+  }
+
   async headObject(bucket, key) {
     const safeBucket = this.resolveBucket(bucket);
     const safeKey = validateObjectKey(key);
 
     try {
       const head = await this.send(new HeadObjectCommand({ Bucket: safeBucket, Key: safeKey }));
-      return { exists: true, size: head.ContentLength ?? null, contentType: head.ContentType || null };
+      return {
+        exists: true,
+        size: head.ContentLength ?? null,
+        contentType: head.ContentType || null,
+        etag: head.ETag || null,
+        lastModified: head.LastModified ? new Date(head.LastModified).toISOString() : null,
+      };
     } catch (error) {
       const status = error?.$metadata?.httpStatusCode;
       if (status === 404 || error?.name === "NotFound" || error?.name === "NoSuchKey") {
-        return { exists: false, size: null, contentType: null };
+        return { exists: false, size: null, contentType: null, etag: null, lastModified: null };
       }
       throw error;
     }

@@ -208,13 +208,13 @@ test("headObject distinguishes missing objects from real failures", async () => 
   const found = makeClient(() => ({ ContentLength: 12, ContentType: "text/plain" }));
   assert.deepEqual(
     await new AwsS3WorkerAdapter(env, { client: found }).headObject("test-bucket", "a.txt"),
-    { exists: true, size: 12, contentType: "text/plain" },
+    { exists: true, size: 12, contentType: "text/plain", etag: null, lastModified: null },
   );
 
   const withoutMetadata = makeClient(() => ({}));
   assert.deepEqual(
     await new AwsS3WorkerAdapter(env, { client: withoutMetadata }).headObject("test-bucket", "a.txt"),
-    { exists: true, size: null, contentType: null },
+    { exists: true, size: null, contentType: null, etag: null, lastModified: null },
   );
 
   for (const missing of [
@@ -225,7 +225,7 @@ test("headObject distinguishes missing objects from real failures", async () => 
     const client = makeClient(() => { throw missing; });
     assert.deepEqual(
       await new AwsS3WorkerAdapter(env, { client }).headObject("test-bucket", "a.txt"),
-      { exists: false, size: null, contentType: null },
+      { exists: false, size: null, contentType: null, etag: null, lastModified: null },
     );
   }
 

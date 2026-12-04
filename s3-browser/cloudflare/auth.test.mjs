@@ -482,7 +482,7 @@ test("worker: preflight allows only a configured origin", async () => {
   });
   assert.equal(allowed.status, 204);
   assert.equal(allowed.headers.get("access-control-allow-origin"), "https://tools.example");
-  assert.equal(allowed.headers.get("access-control-allow-headers"), "Content-Type");
+  assert.equal(allowed.headers.get("access-control-allow-headers"), "Content-Type, If-Match, If-None-Match");
 
   const other = await callApi(handler, "/api/buckets", {
     method: "OPTIONS",

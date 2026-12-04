@@ -1,54 +1,46 @@
 # Getting started (users)
 
-This is the guide for someone who has been given access to a hosted S3 Browser.
-You do not need AWS keys, a Cloudflare account, or anything installed.
+This guide is for someone who has been given access to one or more of the
+browsers. You do not need AWS keys, a Cloudflare account, or anything installed.
 
-If you are the person deploying it, start with
-[Cloudflare deployment](cloudflare-deployment.md) instead.
+Your admin gives you a URL for each app you can use. The three apps are separate
+deployments with separate hostnames, so bookmark each one you need.
 
-## 1. Open the application
+- [S3 Browser](#s3-browser) — manage files
+- [Photo Browser](#photo-browser) — view photos
+- [Audio Browser](#audio-browser) — listen to MP3s and playlists
 
-Your admin will give you a URL that looks like:
+## Signing in
 
-```
-https://s3-browser.<your-subdomain>.workers.dev
-```
+All hosted apps sit behind Cloudflare Access. Open the URL and you are redirected
+to the Access login page before the app loads. Sign in with the identity your
+admin configured (an emailed one-time PIN, or your organisation's identity
+provider). There is no separate password for any of the browsers.
 
-Open it in a normal browser. You will be redirected to a Cloudflare Access login
-page before the application loads. Sign in with the identity your admin
-configured (an emailed one-time PIN, or your organisation's identity provider).
+When something fails, the stage that failed matters:
 
-There is no separate password for S3 Browser. Access issues the session; the
-application trusts it.
+| What you see | Meaning | Who can fix it |
+| --- | --- | --- |
+| A Cloudflare login, "Forbidden", or a redirect loop before the app appears | Access is doing its job; your account is not covered by the policy, or your session expired | Admin |
+| The app loads, but API calls return `401 Unauthorized` | No valid Access token reached the Worker. This is a deployment/route problem, not something you can fix | Admin |
+| `503 Authentication is not available` | The deployment is missing its Access team domain or audience, or cannot reach the signing keys | Admin |
+| `503 Object storage is not configured` | AWS credentials are missing on the Worker | Admin |
 
-If the page loads but every operation fails, see
-[Troubleshooting](#troubleshooting) below — the two failures look different:
+## S3 Browser
 
-| What you see | Meaning |
-| --- | --- |
-| A Cloudflare login or "Forbidden" page before the app appears | Access is doing its job; your account is not covered by the policy, or your session expired |
-| The app loads, but buckets fail with *Unauthorized* | The Worker did not receive a valid Access token — almost always a deployment/configuration problem for your admin, not something you can fix |
-| The app loads, but buckets fail with *Authentication is not available* | The deployment is missing `ACCESS_TEAM_DOMAIN`/`ACCESS_AUD` or cannot reach the signing keys; this is an admin fix |
+S3 Browser is the read-write file manager. It has a hosted variant and a
+local/desktop variant; the differences matter.
 
-## 2. Understand what you are looking at
+### Browse
 
-- **Left sidebar** — the buckets your deployment can see. A bucket allow-list may
-  hide buckets that your AWS account technically has.
-- **Breadcrumb bar** — where you are inside the bucket.
-- **Table** — folders first, then objects, with name, size and modified date.
-- **Operations panel** — copy/move/rename/delete jobs and their progress.
-
-Folders are S3 prefixes, not real directories. A prefix "containing" objects is
-only an illusion of shared name segments; that is why an empty folder may
-disappear.
-
-## 3. Browse
+The hosted UI has a bucket sidebar, a breadcrumb bar, a file table and an
+operations panel.
 
 | Action | How |
 | --- | --- |
 | Open a folder | Double-click, or select and press `Enter` |
 | Go up one level | `Backspace`, or the **Up** button |
-| Back / forward through history | The ← and → toolbar buttons (no keyboard shortcut) |
+| Back / forward through history | The ← and → toolbar buttons |
 | Refresh the current folder | The **Refresh** button |
 | Sort | Click a column header (name, size, date) |
 | Filter this folder | Type in the search box, or press `Ctrl+F` (`Cmd+F` on macOS) or `/` |
@@ -57,7 +49,10 @@ Filtering and sorting apply to what is currently loaded. Large prefixes load in
 pages of 1,000 objects as you scroll; scroll to the end before concluding
 something is missing.
 
-## 4. Select objects
+Folders are S3 prefixes, not real directories. A prefix "containing" objects is
+an illusion of shared name segments, which is why an empty folder can disappear.
+
+### Select and download
 
 | Action | How |
 | --- | --- |
@@ -67,20 +62,14 @@ something is missing.
 | Select all loaded | `Ctrl+A` (`Cmd+A`) |
 | Move focus without selecting | `↑` / `↓`, `Home`, `End` |
 
-Right-click a row or the empty area for the context menu.
+Right-click a row or the empty area for the context menu. To download, select the
+file and press `Enter`, double-click it, or use **Download** in the context menu.
+The object opens in a new tab and is streamed through the Worker.
 
-## 5. Download a file
+Downloads are full objects. Seeking inside a large audio or video file is not
+supported, and folder download is not available; download the objects you need.
 
-Select the file and press `Enter`, double-click it, or use **Download** in the
-context menu. The object opens in a new tab and is streamed through the Worker.
-
-Files are streamed in full. Seeking inside a large audio or video file is not
-supported, and very large downloads are limited by your browser and by the time
-you keep the tab open.
-
-Folder download is not supported; download the objects you need.
-
-## 6. Copy, move, rename and delete
+### Copy, move, rename and delete
 
 These are queued operations. The UI returns immediately and reports progress in
 the operations panel; a queued operation is not a finished one.
@@ -88,59 +77,198 @@ the operations panel; a queued operation is not a finished one.
 | Action | How | Notes |
 | --- | --- | --- |
 | Copy | `Ctrl+C`, navigate, then `Ctrl+V` | Or drag rows onto a folder |
-| Cut / move | `Ctrl+X`, navigate, then `Ctrl+V` | Implemented as copy-then-delete — see the warning below |
-| Drag to move | Drag rows onto a folder or a bucket | Same bucket only for an internal move |
+| Cut / move | `Ctrl+X`, navigate, then `Ctrl+V` | Implemented as copy-then-delete |
+| Drag to move | Drag rows onto a folder or bucket | Same bucket only for an internal move |
 | Rename | Select one item, press `F2` | Prompts for a new name |
-| Delete | `Delete`, or the context menu | Asks for confirmation, then deletes |
+| Delete | `Delete`, or the context menu | Asks for confirmation |
 
 **Move is copy-then-delete, not atomic.** If a move fails part-way you can end up
 with both copies or with some objects moved and others not. Read the operation's
 error and result before assuming it completed. Retry a failed operation from the
 operations panel rather than repeating the whole action.
 
-Deleting a folder prefix deletes the object keys under it. There is no recycle
-bin and no versioning UI; recovery depends entirely on your bucket's AWS
-configuration.
+Deleting a folder prefix deletes the keys under it. There is no recycle bin and
+no versioning UI; recovery depends on the bucket's AWS configuration.
 
-## 7. Watch operations
+The operations panel polls while the page is open. **Retry** is available only for
+failed operations. **Cancel** sets a flag the running operation checks between
+objects; work already done is not rolled back, so a cancelled move may have moved
+some objects.
 
-The operations panel polls while the page is open. Each operation shows queued,
-running, completed, failed or cancelled, with progress and any error.
+### Local and desktop use
 
-- **Retry** is available only for failed operations.
-- **Cancel** sets a flag that the running operation checks between objects. Work
-  already done is not rolled back: a cancelled move may have moved some objects.
+The local and desktop variants use the same UI against a Node backend on your
+machine. They support drag-and-drop uploads and keep the operation queue on disk,
+so history survives restarts. The hosted Worker supports neither local uploads
+nor a durable queue.
 
-Close the tab when you are finished. An idle open tab keeps polling the Worker,
-which consumes your deployment's daily free request allowance
-([costs and limits](costs-and-limits.md)).
+```bash
+cd s3-browser
+npm install
+npm start           # http://127.0.0.1:3737
+```
 
-## 8. Limits you should expect in hosted mode
+The backend uses your AWS CLI profile (default `personal`) or standard AWS
+environment variables. See the [S3 Browser README](../s3-browser/README.md) for
+building the standalone Windows executable, the desktop shell and Helm.
 
-- **This is not a full local-file manager.** Dropping files from your computer
-  into the browser does not upload them in the hosted variant. The Worker rejects
-  that operation because it cannot read your filesystem.
-- **Long operations can fail part-way.** A single queued operation runs inside one
-  Worker invocation, which has a subrequest budget. Copying or moving more than
-  roughly 25 objects, or deleting more than roughly 50, in one go can hit that
-  ceiling. Split large jobs into batches.
-- **History is not durable.** If the Worker restarts between requests, the
-  operations list resets. Do not rely on it as an audit log.
-- **Everyone admitted by the Access policy shares the same S3 permissions.** There
-  are no per-user roles inside the app.
+### Hosted limits to expect
+
+- **Dropping files from your computer does not upload them.** The hosted Worker
+  rejects that operation because it cannot read your filesystem.
+- **Long operations can fail part-way.** A queued operation runs inside one
+  Worker invocation with a subrequest budget. Copying or moving more than roughly
+  25 objects, or deleting more than roughly 50, can hit that ceiling. Batch large
+  jobs.
+- **History is not durable.** If the Worker restarts, the operations list resets.
+  Do not use it as an audit log.
+- **Everyone admitted by the Access policy shares the same S3 permissions.**
+- **An idle tab consumes requests.** The operations panel polls about every 1.2
+  seconds, which can approach the free daily allowance. Close the tab when done.
+
+## Photo Browser
+
+Photo Browser is a read-only gallery over a private bucket. It is hosted only.
+
+### Browse
+
+The root page lists browsable folders. Open a folder to see a responsive grid of
+photos with captions. Thumbnails load lazily as you scroll.
+
+Sorting and filtering apply to the objects examined for the current page, never
+to the whole folder. A filter examines at most 1,000 objects and says so. Links
+that ask for favourites or tags (`fav=`, `tag=`) report that those filters are not
+available yet; they are not silently ignored.
+
+### Open and view
+
+Click a photo to open it in a full-size dialog. Use **Previous** / **Next** or the
+left and right arrow keys to move through the folder, and `Escape` to close. The
+`/photo` page is the no-JavaScript path and also offers previous/next links.
+
+### Photo details
+
+The photo page separates three kinds of information:
+
+- **S3 object metadata** — key, size, content type, last modified and related
+  stored-object facts, in a collapsed disclosure.
+- **Image metadata (EXIF)** — camera, lens, exposure, capture time, dimensions and
+  GPS when present.
+- **Application metadata** — reserved for a later phase; not editable today.
+
+Inspection is explicit about uncertainty: `complete` means the header was read
+and metadata found; `absent` means the whole file was read and has no EXIF;
+`truncated` means the inspection window (128 KiB) ended first; `malformed` means
+the whole file was read but its metadata block is incomplete; `unsupported` means
+that file type is not parsed. JPEG EXIF is supported; PNG, WebP and GIF expose
+dimensions; TIFF and HEIC are reported as unsupported rather than guessed at.
+
+### Read-only, by design
+
+There are no uploads, deletes, moves, renames, copies, metadata edits, tags or
+favourites. The only actions are viewing and opening/downloading the original.
+
+### Limits
+
+- Thumbnails are not generated on demand. By default the grid loads the original
+  with lazy loading; an admin can configure a pre-generated thumbnail tree.
+- A tile can point at an object the bucket will not serve. The page replaces a
+  failed image with a "no preview" placeholder; the detail page explains when an
+  object is inaccessible.
+- Folder lists below the root are page-scoped, like the photo grid.
+
+## Audio Browser
+
+Audio Browser is a read-only MP3 browser and player. It is hosted only.
+
+### Browse and play
+
+Folders, tracks, sizes and modification dates are listed with breadcrumbs and
+pagination. Non-MP3 objects are counted ("Not shown: N objects that are not MP3
+audio") rather than silently dropped. Sorting applies to the tracks on the page;
+a filtered request scans at most five listing pages, and the page states the
+bound it used.
+
+Each track row has a play control when JavaScript is available. Without
+JavaScript, the play controls stay hidden and every row remains a link to its
+track page.
+
+### Track page
+
+The track page has a native `<audio controls>` player, previous/next links, a
+download link and the S3 object facts in a collapsed disclosure. Playback and
+seeking go directly from the browser to S3 through a short-lived presigned URL.
+
+The page prints when its signed URL expires (one hour by default). If a long track
+outlives that URL, a seek after expiry fails until you reload the page. Playback
+that already buffered keeps going.
+
+### Play from the list
+
+With JavaScript, a sticky bar follows the list:
+
+- **Play** starts the row you choose; **Previous** / **Next** move through the
+  page's tracks in order.
+- The bar shows the title and "n of m", and says "end of playlist" at the last
+  playlist entry.
+- At the end of a browse page, it offers **Continue to the next page**.
+- A signed URL that dies mid-track is re-minted once and resumes where it
+  stopped; a second failure is shown and the play button retries.
+
+Playback is page-scoped. Opening another page stops it; there is no browser
+storage, history or cross-page queue.
+
+### Playlists
+
+A playlist is a UTF-8 `.m3u` file stored beside the tracks. It must be a direct
+child of the folder you open (for example `albums/alpha/list.m3u` for
+`prefix=albums/alpha/`). The folder page lists playlists in a **Playlists**
+section; open one to see its queue and play it in file order.
+
+- `#EXTM3U` and `#PLAYLIST:<name>` are supported; the playlist name becomes the
+  page title, otherwise the file name is used.
+- `#EXTINF` titles and durations are shown; a missing or malformed value falls
+  back to the file name and is not fatal.
+- Nested relative paths, spaces, literal `%`, duplicates and file order are kept.
+- Invalid entries are listed separately with a reason rather than silently
+  dropped: absolute paths, URLs, drive letters, traversal and unsupported types
+  are invalid per entry.
+- Any HLS tag (`#EXT-X-`) rejects the whole file. `.m3u8` is treated as HLS and is
+  not supported. Playlist editing and URL imports do not exist.
+- Entry counts are resolved MP3 entries, not verified objects. S3 is asked for an
+  object only when it plays, so a missing object fails at that point.
+- A playlist re-read on every play means a changed file is authoritative: if your
+  current entry was removed or altered, that play reports a clear error while
+  other entries and Previous/Next remain usable.
+
+### Limits
+
+- MP3 only; there is no ID3 parsing, transcoding, waveform or listening history.
+  Titles come from file names, playlist `#EXTINF` metadata, or the browser's own
+  decoder.
+- Playback support is whatever the visitor's browser supports for MP3.
+- Sorting and filtering are page-scoped; there is no folder-wide search.
+- The first three playlists on a folder page have their entry counts read; the
+  rest say "Entry count unavailable".
 
 ## Troubleshooting
 
 | Symptom | Likely cause | Who can fix it |
 | --- | --- | --- |
-| Login loop, or "Forbidden" | Email/identity not in the Access policy | Admin |
-| `401 Unauthorized` on every API call, app UI still loads | No valid `Cf-Access-Jwt-Assertion` reached the Worker — the Access application is not attached to the route you are using, or the Worker is being reached by another route | Admin |
-| `503 Authentication is not available` | `ACCESS_TEAM_DOMAIN` or `ACCESS_AUD` missing, or the JWKS endpoint is unreachable from the Worker | Admin |
+| Login loop, "Forbidden", or no app | Email/identity not in the Access policy, or an expired session | Admin |
+| App loads, but every API call is `401` | The Access token is not reaching the Worker, or the Access application is attached to a different route | Admin |
+| `503 Authentication is not available` | `ACCESS_TEAM_DOMAIN` / `ACCESS_AUD` missing or wrong, or the JWKS endpoint is unreachable | Admin |
 | `503 Object storage is not configured` | AWS secrets are missing on the Worker | Admin |
-| `400 Invalid operation type: syncLocalToS3` | You dropped local files; unsupported in hosted mode | Nobody — use the local/desktop app |
-| Operations fail with AWS permission errors | The deployment's IAM key lacks the action, or the bucket is outside the allow-list | Admin |
-| Operations are lost after a while | Non-durable, module-local queue | Known limitation |
+| S3 Browser operations fail with AWS permission errors | The IAM key lacks the action, the region is wrong, or the bucket is outside the allow-list | Admin |
+| S3 Browser operations disappear after a while | The hosted queue is module-local memory, not durable | Known limitation |
+| Photo tile shows "no preview" | The object is denied or deleted; the listing does not check every object up front | Admin or bucket owner |
+| Audio seek stops working after a while | The presigned URL expired; reload the page | You; admin can raise the TTL |
+| An audio playlist entry reports it is no longer available | The playlist changed and that exact entry is no longer a member; choose another entry | Playlist owner |
+| `Error 1027` | The deployment's daily free request allowance is exhausted | Admin; wait for the UTC reset |
 
-When reporting a problem, say which of these messages you saw. That distinction
-("the app did not load" vs "the app loaded and the API refused") is the fastest
-way to route it.
+## Close your tabs
+
+The hosted S3 Browser polls while a tab is open and is the only app that does so.
+Closing tabs when you finish keeps the deployment inside its free request
+allowance. Photo and Audio Browser do not poll; they make requests as you navigate
+and play.

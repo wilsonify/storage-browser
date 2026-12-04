@@ -1,9 +1,12 @@
 # Security model (admins and developers)
 
-S3 Browser performs destructive operations with a real AWS identity. Treat the
-deployment as an admin console for those buckets, not as a public file viewer.
+The three browsers have different blast radii. S3 Browser performs destructive
+operations with a real AWS identity; Photo and Audio Browser are read-only. Treat
+every deployment as an admin console for the bucket it can reach, not as a public
+file viewer.
 
-This document describes what protects it, what does not, and what you still own.
+This document describes the shared model, what differs per app, and what you still
+own.
 
 ## Trust boundaries
 
@@ -15,29 +18,34 @@ Internet
   │                                            ▼
   └─────────────────────────────────────► Cloudflare Worker
                                              ├─(2) verifies the Access JWT
-                                             ├─(3) applies CORS (origins only)
+                                             ├─(3) validates inputs / CORS
                                              └─(4) calls S3 with Worker secrets
                                                         │
                                                         ▼
-                                                   AWS S3
+                                                   AWS S3 (private)
 ```
 
-Four independent facts, each of which must hold:
+Four independent facts must hold:
 
 1. **Access admits the person.** Without a policy match there is no session.
 2. **The Worker verifies the token.** A request that did not come through Access
    with a valid, correctly-audienced token is rejected.
-3. **CORS is not authorization.** It only decides which browser origins may read a
-   response. Unset `ALLOWED_ORIGINS` denies all cross-origin use.
+3. **Inputs are validated.** Bucket, prefix, key and cursor are checked before S3.
 4. **IAM limits the damage.** The key in Worker secrets is the final bound on what
-   any admitted user can do.
+   an admitted user can do.
+
+Photo and Audio Browser add a fifth exposure: their pages contain short-lived
+presigned S3 URLs. Those URLs are bearer credentials for one object until they
+expire.
 
 ## Layer 1 — Cloudflare Access
 
 Configured in the dashboard, not in this repository. Recommended:
 
-- One policy per audience. Start with an explicit email list or a one-time-PIN
-  rule; add an identity provider when there is more than one person.
+- One **Access application per hostname**, each with its own policy and AUD. The
+  team domain can be shared.
+- Start with an explicit email list or a one-time-PIN rule; add an identity
+  provider when there is more than one person.
 - Keep the session duration sane (hours, not weeks) — the Worker accepts a token
   only while it is valid.
 - For automation, use an Access **service token** rather than sharing a human
@@ -45,18 +53,17 @@ Configured in the dashboard, not in this repository. Recommended:
 - Remember Access protects **routes**, not the Worker. Preview URLs, custom
   domains and additional routes each need attention.
 
+An AUD is bound to one Access application. Copying Photo Browser's AUD into Audio
+Browser does not grant access; it makes Audio Browser reject valid Audio tokens.
+
 ## Layer 2 — Worker JWT verification
 
-Implemented in [cloudflare/auth.mjs](../s3-browser/cloudflare/auth.mjs) and applied
-in [cloudflare/worker.mjs](../s3-browser/cloudflare/worker.mjs) before any
-privileged routing.
-
-What is checked, in order:
+The same verification runs in all three Workers; the module is copied, not shared:
 
 | Check | Failure |
 | --- | --- |
 | `ACCESS_TEAM_DOMAIN` and `ACCESS_AUD` are configured | `503`, no privileged work |
-| `Cf-Access-Jwt-Assertion` header is present and is a 3-part JWT | `401` |
+| `Cf-Access-Jwt-Assertion` is present and a 3-part JWT | `401` |
 | Header `alg` is exactly `RS256`; `kid` present | `401` |
 | Signing keys fetched from `https://<team>/cdn-cgi/access/certs` | `503` — fail closed, no stale-key fallback |
 | `kid` matches a published RSA key (one rate-limited refresh for rotation) | `401` |
@@ -68,80 +75,86 @@ What is checked, in order:
 
 Implementation notes:
 
-- Keys are cached in memory for five minutes. If a key id is unknown, the key set
-  is refreshed at most once per 30 seconds, so an unauthenticated caller cannot
-  turn every request into a subrequest.
-- The `CF_Authorization` cookie is deliberately ignored. Cloudflare's own guidance
-  is to validate the header, because the cookie is not guaranteed to be forwarded.
-- Tokens are never logged, echoed, or stored.
-- There is no bypass switch, no `DISABLE_AUTH` variable, and no local-development
-  exemption. Adding one would break the only control that survives an Access
-  misconfiguration.
+- Keys are cached in memory for five minutes. An unknown key id triggers at most
+  one refresh per 30 seconds, so an unauthenticated caller cannot turn every
+  request into a subrequest.
+- The `CF_Authorization` cookie is deliberately ignored; the header is the value
+  Cloudflare guarantees to forward.
+- Tokens are never logged, echoed or stored.
+- There is no bypass switch, no `DISABLE_AUTH` variable, and no
+  local-development exemption in a production entry. Photo and Audio Browser use
+  a separate, loopback-only `dev-entry` for local work.
 
 ### Public surfaces
 
-Exactly two API surfaces skip authentication:
+| App | Surface | Response | Why it is safe |
+| --- | --- | --- | --- |
+| S3 Browser | `OPTIONS` on `/api/*` | `204`, CORS headers only for configured origins | Preflight carries no credentials and grants nothing |
+| All | `GET /api/health` | `{"ok":true}` | No region, configuration, credential state or timestamp is disclosed |
+| Photo, Audio | Everything else | `401`, then `404`/`405` | Authentication runs before routing and before assets; non-GET/HEAD is `405` |
 
-| Surface | Response | Why it is safe |
-| --- | --- | --- |
-| `OPTIONS` on any `/api/*` path | `204`, CORS headers only for configured origins | Preflight carries no credentials and grants nothing |
-| `GET /api/health` | `{"ok":true}` | No region, configuration, credential state or timestamp is disclosed |
+`/api/health` skips JWT verification at the Worker level. That is not a promise of
+public reachability: where Access covers the hostname — the recommended
+configuration — an anonymous external request is redirected to the Access login
+before it reaches the Worker. The route answers only to a caller Access has
+already admitted.
 
-Everything else — buckets, listing, download, upload, move, operations, retry,
-cancel — requires a verified token. Non-API paths return `404` JSON from the
-Worker; the UI itself is served as static assets.
+Photo and Audio Browser authenticate **every other request**, including
+`/styles.css` and `/viewer.js` or `/player.js`, because `run_worker_first` is
+enabled. Their assets carry `401` rather than being served as public static files.
 
-## Layer 3 — CORS
+S3 Browser's UI is served as Workers static assets and is not individually
+authenticated by the Worker; Access is the gate for the hostname. Its API fails
+closed even if the static UI is reachable.
+
+## Layer 3 — Input validation, CORS and CSRF
+
+### S3 Browser
 
 - `ALLOWED_ORIGINS` unset or empty ⇒ no `Access-Control-Allow-Origin` on any
   response, and none on preflight.
-- Only exact configured origins are echoed. Wildcards are never emitted.
-- `Access-Control-Allow-Credentials: true` is sent only to an allowed origin.
+- Only exact configured origins are echoed. Wildcards are never emitted;
+  `Vary: Origin` is always set.
 - Allowed request headers are limited to `Content-Type`. The browser cannot and
   does not set `Cf-Access-Jwt-Assertion`.
-- `Vary: Origin` is always set on API responses.
+- Bucket and key inputs are validated for shape and traversal before reaching S3.
+- The local Node server does **not** authenticate callers. It is loopback-oriented;
+  keep `S3_BROWSER_HOST` on `127.0.0.1` unless you put your own verified access
+  control in front of it.
+- In hosted mode, the app has no cookie-based authentication of its own, and
+  mutations require a valid Access JWT. The local server is unauthenticated and
+  must stay on loopback. If you add a custom domain or a second Access
+  application, re-check that assumption.
 
-The bundled UI is same-origin and needs no entry. Add an origin only if you are
-building a separate client that is itself behind the same Access application.
+### Photo and Audio Browser
 
-## Layer 4 — Public assets
+- Pages allow `GET`/`HEAD`; API routes are `GET`-only. Anything else is `405`,
+  with `Allow: GET, HEAD` for pages and `Allow: GET` for API paths. There is no
+  mutation endpoint and therefore no CSRF surface in this release.
+- Bucket names, prefixes, cursors and keys are validated before an S3 client is
+  constructed. Cursors must stay inside the requested prefix.
+- Photo Browser hides and refuses the reserved `.photo-browser/` prefix.
+- Audio Browser caps playlist reads at 64 KiB, 500 entries and 1,024-byte keys,
+  rejects HLS, traversal, schemes and control characters, and signs only an exact
+  resolved entry.
+- Rendered HTML escapes every value; the viewer/player scripts use `textContent`
+  and never `innerHTML`.
+- There is no CORS surface: pages and assets are same-origin.
 
-`assets.directory` is the repository root, so
-[.assetsignore](../s3-browser/.assetsignore) is a whitelist:
+## Layer 4 — IAM
 
-```
-/*
-!/index.html
-!/assets
-```
+### IAM by app
 
-That publishes exactly three files: `index.html`,
-`assets/s3_browser_icon.ico`, `assets/s3_browser_icon.svg`. Everything else —
-`node_modules`, `src-tauri`, `dist`, `scripts`, `test`, `cloudflare`,
-`package.json`, `package-lock.json`, `wrangler.jsonc` (gitignored), docs, `.data`,
-`.freebuff`, `.wrangler` — is excluded.
+| App | Required S3 actions | Damage if the key leaks |
+| --- | --- | --- |
+| **S3 Browser** | `s3:ListAllMyBuckets`, `s3:ListBucket`, `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject` | Read, overwrite and delete every object the key can reach |
+| **Photo Browser** | `s3:ListBucket`, `s3:GetObject` | Read every object the key can reach |
+| **Audio Browser** | `s3:ListBucket`, `s3:GetObject` | Read every object the key can reach |
 
-Keep it a whitelist. An ignore-list version silently publishes every file added
-later, which is how `.env`-style leaks happen. Verify before deploying:
+Use a **dedicated IAM user per app**. Photo and Audio can use the same policy
+shape, but separate keys keep one app's leak from affecting the other.
 
-```bash
-WRANGLER_LOG=debug npx wrangler deploy --dry-run --outdir .wrangler/dry-run
-```
-
-## Credentials
-
-- `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` are Worker **secrets**, set with
-  `npx wrangler secret put`. They are never sent to the browser, never embedded in
-  assets, and never appear in API responses.
-- `ACCESS_TEAM_DOMAIN`, `ACCESS_AUD`, `ALLOWED_ORIGINS`, bucket names and region
-  are public identifiers and belong in vars.
-- The Worker reports a generic `500 Request failed` for unexpected errors and logs
-  only the error type, because SDK error text can carry bucket names, request ids
-  and SigV4 credential scopes.
-
-### Least-privilege IAM
-
-Create a dedicated user. Start from this and narrow it:
+### S3 Browser policy
 
 ```json
 {
@@ -172,53 +185,134 @@ Create a dedicated user. Start from this and narrow it:
 }
 ```
 
-`s3:ListAllMyBuckets` is what populates the sidebar; without it the Worker cannot
-list buckets. If you only ever use one bucket, consider dropping it and treating
-the single-bucket view as the product surface — the API still requires an explicit
-bucket parameter.
+For a read-only S3 Browser deployment, remove the third statement. The UI still
+offers delete and move; those operations fail with S3 permission errors.
 
-For a read-only deployment, remove the third statement. The UI will still offer
-delete and move, and those operations will fail with S3 permission errors — the
-UI does not hide actions it cannot perform.
+### Photo and Audio Browser policy
 
-### Rotation
-
-```bash
-npx wrangler secret put AWS_ACCESS_KEY_ID
-npx wrangler secret put AWS_SECRET_ACCESS_KEY
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "ListObjects",
+      "Effect": "Allow",
+      "Action": "s3:ListBucket",
+      "Resource": "arn:aws:s3:::YOUR-BUCKET"
+    },
+    {
+      "Sid": "ReadObjects",
+      "Effect": "Allow",
+      "Action": "s3:GetObject",
+      "Resource": "arn:aws:s3:::YOUR-BUCKET/*"
+    }
+  ]
+}
 ```
 
-Rotating the AWS key takes effect after the secret update. Revoking an Access user
-happens in the Access policy; their existing session lasts until the token expires.
+`s3:GetObject` also authorises `HeadObject` and ranged `GetObject`, which is what
+both apps use. Do **not** grant `s3:PutObject`, `s3:DeleteObject` or
+`s3:CopyObject`. Photo Browser's future metadata phase would add `s3:PutObject`
+scoped to `.photo-browser/*` only; it is not part of this release.
+
+## Media exposure: proxied vs presigned
+
+| App | How bytes reach the browser | Credential lifetime |
+| --- | --- | --- |
+| S3 Browser | Streamed through the Worker after authentication | Worker session only |
+| Photo Browser | Presigned S3 URL per tile/full image/download | 15 minutes |
+| Audio Browser | Presigned S3 URL per play/download | 60 minutes by default (`PRESIGN_TTL_SECONDS`, 60..604800) |
+
+S3 Browser's downloads do not create a shareable URL, but they do pass through the
+Worker and are limited by its response handling. Photo and Audio keep bytes out of
+the Worker, at the cost of a bearer URL appearing in an authenticated page's HTML.
+
+Photo and Audio pages are `Cache-Control: no-store` and
+`Referrer-Policy: no-referrer`; Photo Browser's images and viewer also set
+`referrerpolicy`, while Audio Browser relies on the page-level header. A presigned
+URL cannot leak through a referrer header to a third party. Anyone who
+already has the page's HTML already had access to the page.
+
+The bucket stays private: no bucket policy, ACL change or public access is
+required or recommended.
+
+## Public assets
+
+- **S3 Browser:** [`s3-browser/.assetsignore`](../s3-browser/.assetsignore) is a
+  whitelist. It publishes exactly `index.html` and the two icons under `assets/`.
+  Everything else — `node_modules`, `src-tauri`, `dist`, tests, Worker code,
+  `package.json`, `wrangler.jsonc`, docs — is excluded. Keep it a whitelist.
+- **Photo Browser:** `public/` is served through the Worker after authentication.
+  `check:deploy` fails if the development harness or benchmark code reaches the
+  bundle.
+- **Audio Browser:** `public/` is served through the Worker after authentication.
+  `check:deploy` fails if development code reaches the bundle.
+
+## Secrets, logging and rotation
+
+- `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` are Worker **secrets** in all
+  three apps. They are never sent to the browser, embedded in assets or returned in
+  API responses.
+- `ACCESS_TEAM_DOMAIN`, `ACCESS_AUD`, `ALLOWED_ORIGINS`, bucket names and region
+  are public identifiers and belong in vars.
+- Errors returned to the browser are generic. Workers log only an error name and,
+  where useful, an S3 HTTP status — never object keys, metadata values, GPS
+  coordinates, signed URLs or credentials. Tests assert this.
+- Rotate a key with `npx wrangler secret put`; it takes effect immediately. Revoke
+  a person in the Access policy; their session lasts until the token expires.
 
 ## What is not protected
 
-- **No per-user authorization.** Every admitted user can do everything the IAM key
-  allows, on every bucket in the allow-list. There are no roles, no read-only
-  users, no per-prefix scoping.
-- **No audit trail in the application.** Cloudflare logs requests (not object
-  content); object-level history requires S3 server access logs or CloudTrail,
-  which are off by default and can cost money.
-- **No rate limiting** beyond the platform's free-tier request ceiling. A
-  compromised Access session can issue requests as fast as the plan allows.
-- **No CSRF token** — the app has no cookie-based auth of its own, and mutations
-  require a valid Access JWT. If you add a custom domain or a second Access
-  application, re-check this assumption.
-- **No CSP or security headers are set.** The UI escapes object names before
-  inserting them into HTML, but a Content-Security-Policy is not shipped. Adding a
-  `_headers` file with a strict CSP is a reasonable future hardening step, not
-  currently implemented.
-- **No defence against a malicious object name** beyond escaping at render time and
-  key validation at the adapter. Bucket and key inputs are validated for traversal
-  and shape before reaching S3.
+- **No per-user authorization.** Every admitted user can do everything the IAM
+  key allows on every bucket in the allow-list. There are no roles, read-only
+  users, sharing links or per-prefix scoping.
+- **No audit trail in the application.** Cloudflare logs requests; object-level
+  history requires S3 server access logs or CloudTrail, both off by default and
+  potentially billable.
+- **No rate limiting** beyond the platform's free-tier request ceiling and each
+  Worker's own subrequest cap. A compromised Access session can issue requests as
+  fast as the plan allows.
+- **No CSP is shipped.** The UIs escape object names before inserting them into
+  HTML; a Content-Security-Policy remains a reasonable future hardening step.
+- **No backup or versioning UI.** Deleting a prefix is immediate.
+- **No protection against a hostile object name** beyond escaping at render time
+  and key validation before the S3 call.
+- **S3 Browser's local server is unauthenticated.** Keep it on loopback.
+- **Presigned URLs are bearer credentials.** Anyone with the URL can fetch the
+  object until it expires.
 
 ## Hardening checklist
 
-- [ ] Access enabled on the exact route you use; policy lists only intended people
-- [ ] `ACCESS_TEAM_DOMAIN` and `ACCESS_AUD` set; `/api/health` reachable only behind Access
+Shared:
+
+- [ ] One Access application per hostname, with a policy listing only intended
+      people
+- [ ] `ACCESS_TEAM_DOMAIN` and `ACCESS_AUD` set correctly for **that** Worker
+- [ ] AWS key is a dedicated IAM user, scoped to the intended buckets and actions
+- [ ] `ALLOWED_BUCKETS` matches the IAM scope
+- [ ] No secrets in the gitignored `wrangler.jsonc`, a committed `.dev.vars`, or
+      the repository
+- [ ] `npm run check:deploy` shows only expected bindings and assets
+- [ ] Someone knows how to rotate the AWS key and revoke an Access user
+
+S3 Browser additionally:
+
 - [ ] `ALLOWED_ORIGINS` empty, or exactly the origins you mean to allow
 - [ ] `.assetsignore` intact; dry run shows three assets
-- [ ] AWS key is a dedicated IAM user, scoped to the intended buckets and actions
-- [ ] `ALLOWED_BUCKETS` matches that IAM scope
-- [ ] No secrets in the local (gitignored) `wrangler.jsonc`, committed `.dev.vars`, or the repository
-- [ ] Someone knows how to rotate the AWS key and revoke an Access user
+- [ ] The local Node server is not exposed beyond loopback
+- [ ] Read-only IAM if the deployment should not mutate objects
+
+Photo Browser additionally:
+
+- [ ] IAM policy has no write action
+- [ ] `.photo-browser/` is reserved and not browsable
+- [ ] `THUMB_PREFIX`, if set, points at a tree you control
+- [ ] Presigned URLs are short-lived (15 minutes) and pages are `no-store`
+
+Audio Browser additionally:
+
+- [ ] IAM policy has no write action
+- [ ] `PRESIGN_TTL_SECONDS` is appropriate for the longest track
+- [ ] Playlist files are treated as untrusted text (the Worker already bounds and
+      validates them)
+- [ ] Signed-out `/browse`, `/track`, `/playlist` and `/api/play` return `401`

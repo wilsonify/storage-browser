@@ -38,7 +38,7 @@ test("the production config points at the authenticated entry", () => {
 
 test("static assets are confined to public/ and reach the Worker first", () => {
   assert.deepEqual(production.assets, { directory: "./public", binding: "ASSETS", run_worker_first: true });
-  assert.deepEqual(readdirSync(join(root, "public")).sort(), ["player-state.mjs", "player.js", "styles.css"]);
+  assert.deepEqual(readdirSync(join(root, "public")).sort(), ["player-state.mjs", "player.js", "playlist.js", "styles.css"]);
 });
 
 test("every Worker variable is a string", () => {
@@ -178,7 +178,22 @@ test("the only object body read is the bounded playlist text read", () => {
   assert.match(s3, /readBoundedBody\(response, MAX_PLAYLIST_BYTES\)/);
   assert.match(s3, /reader\.cancel\(\)/);
 
-  const m3u = readFileSync(join(root, "src/m3u.mjs"), "utf8");
-  assert.match(m3u, /MAX_PLAYLIST_ENTRIES = 500/);
-  assert.match(m3u, /MAX_KEY_BYTES/);
+  const format = readFileSync(join(root, "src/playlist-format.mjs"), "utf8");
+  assert.match(format, /MAX_PLAYLIST_ENTRIES = 500/);
+  assert.match(format, /MAX_KEY_BYTES/);
+});
+
+test("the playlist format is a pure module reusable outside the Worker", () => {
+  const format = readFileSync(join(root, "src/playlist-format.mjs"), "utf8");
+  for (const forbidden of ["@aws-sdk", "./s3.mjs", "./worker.mjs", "env.ASSETS", "fetch("]) {
+    assert.equal(format.includes(forbidden), false, `playlist-format.mjs must not depend on ${forbidden}`);
+  }
+  assert.match(format, /from "\.\/keys\.mjs"/);
+  assert.match(format, /from "\.\/names\.mjs"/);
+});
+
+test("playlist root entries are configured by a string var with a safe default", () => {
+  assert.equal(typeof production.vars.PLAYLIST_ROOT_PREFIX, "string");
+  assert.equal(production.vars.PLAYLIST_ROOT_PREFIX, "music/");
+  assert.equal(development.vars.PLAYLIST_ROOT_PREFIX, "music/");
 });

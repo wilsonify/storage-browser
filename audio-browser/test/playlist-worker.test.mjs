@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import { MAX_PLAYLIST_BYTES } from "../src/s3.mjs";
+import { trackHref } from "../src/tracks.mjs";
 import { createHandler } from "../src/worker.mjs";
 import { audioObject, authenticatedAs, baseEnv, call, createFakePresigner, createMemoryS3, playlistObject } from "./helpers.mjs";
 
@@ -194,7 +195,9 @@ test("playlist-derived names, titles, paths and keys are escaped in their own co
   assert.ok(!html.includes("<script>alert(1)</script>"));
   assert.ok(!html.includes("<img src=x onerror=alert(2)>"));
   assert.ok(!html.includes("<script>alert(3)</script>"));
-  assert.equal((html.match(/<script/g) || []).length, 1, "only the application's own module script is a script element");
+  assert.equal((html.match(/<script/g) || []).length, 2, "only the application's own module scripts are script elements");
+  assert.match(html, /<script type="module" src="\/player\.js"><\/script>/);
+  assert.match(html, /<script type="module" src="\/playlist\.js"><\/script>/);
 });
 
 test("a literal percent in a playlist path survives the Worker-to-S3 round trip", async () => {
@@ -400,6 +403,13 @@ test("an all-invalid playlist lists the reasons and offers no play control", asy
   assert.match(html, /external path/);
   assert.ok(!/id="now-playing"/.test(html));
   assert.ok(!/data-play-playlist/.test(html));
+  // Copy all paths keeps the whole file in order, unplayable entries included.
+  assert.ok(
+    html.includes(
+      'data-copy-paths="[&quot;notes.txt&quot;,&quot;../escape.mp3&quot;,&quot;https://example.com/a.mp3&quot;]"',
+    ),
+    "copy-all includes every source line, not just the queue",
+  );
 });
 
 test("a valid entry whose object is missing is still queued, and playing it mints a URL without a HEAD", async () => {
@@ -450,6 +460,152 @@ test("the playlist page is authenticated and GET/HEAD-only before storage", asyn
   const post = await call(worker, playlistPagePath(), { env, method: "POST" });
   assert.equal(post.status, 405);
   assert.equal(post.headers.get("allow"), "GET, HEAD");
+});
+
+test("bucket-root entries resolve against the configured namespace and play by exact membership", async () => {
+  const key = "music/Beatles, The/1964 - A Hard Day's Night/01 - A Hard Day's Night.mp3";
+  const text = [
+    "#PLAYLIST: Root",
+    `/music/${key.slice("music/".length)}`,
+    "local.mp3",
+    "/elsewhere/skip.mp3",
+  ].join("\n");
+  const objects = [
+    playlistObject("playlists/root.m3u", text),
+    audioObject(key),
+    audioObject("playlists/local.mp3"),
+  ];
+  const { worker, presigner, env } = build({ objects });
+
+  const html = await (
+    await call(worker, playlistPagePath({ key: "playlists/root.m3u", prefix: "playlists/" }), { env })
+  ).text();
+
+  assert.match(html, /3 entries in the file · 2 queued for playback · 1 entry not playable/);
+  assert.ok(html.includes('<code class="playlist-entry-key">music/Beatles, The/1964 - A Hard Day&#39;s Night/01 - A Hard Day&#39;s Night.mp3</code>'));
+  assert.match(html, /data-play-key="music\/Beatles, The\/1964 - A Hard Day&#39;s Night\/01 - A Hard Day&#39;s Night\.mp3"/);
+  assert.match(html, /outside the permitted playlist root \(music\/\)/);
+  assert.match(html, /href="\/download-playlist\?key=playlists%2Froot\.m3u&amp;prefix=playlists%2F"/);
+  assert.ok(!/X-Amz-Signature/.test(html), "the page stores no signed URL, not even for the download");
+
+  // A bucket-root entry links to its own folder, not to the playlist's folder.
+  const rootTrackHref = trackHref(key, { prefix: "music/Beatles, The/1964 - A Hard Day's Night/" })
+    .replaceAll("&", "&amp;");
+  assert.ok(html.includes(`href="${rootTrackHref}"`), "the root entry keeps a music/ track link");
+
+  const response = await call(worker, playPath({ key, prefix: "playlists/", playlist: "playlists/root.m3u" }), { env });
+  assert.equal(response.status, 200);
+  assert.equal(presigner.calls.at(-1).key, key);
+
+  const notAMember = await call(
+    worker,
+    playPath({ key: "music/Elsewhere/02.mp3", prefix: "playlists/", playlist: "playlists/root.m3u" }),
+    { env },
+  );
+  assert.equal(notAMember.status, 400);
+  assert.match((await notAMember.json()).error, /not an entry in this playlist/);
+});
+
+test("a tighter PLAYLIST_ROOT_PREFIX makes the same entry invalid on the page and in the signer", async () => {
+  const env = baseEnv({ PLAYLIST_ROOT_PREFIX: "library/" });
+  const text = "#EXTM3U\n/music/Artist/01.mp3\n";
+  const { worker, presigner } = build({
+    objects: [playlistObject("playlists/tight.m3u", text), audioObject("music/Artist/01.mp3")],
+    env,
+  });
+
+  const html = await (
+    await call(worker, playlistPagePath({ key: "playlists/tight.m3u", prefix: "playlists/" }), { env })
+  ).text();
+  assert.match(html, /outside the permitted playlist root \(library\/\)/);
+  assert.match(html, /0 queued for playback/);
+
+  const response = await call(
+    worker,
+    playPath({ key: "music/Artist/01.mp3", prefix: "playlists/", playlist: "playlists/tight.m3u" }),
+    { env },
+  );
+  assert.equal(response.status, 400);
+  assert.equal(presigner.calls.length, 0);
+});
+
+test("an empty PLAYLIST_ROOT_PREFIX disables root entries but keeps relative ones", async () => {
+  const env = baseEnv({ PLAYLIST_ROOT_PREFIX: "" });
+  const { worker } = build({
+    objects: [
+      playlistObject("playlists/none.m3u", "#EXTM3U\n/music/Artist/01.mp3\nlocal.mp3\n"),
+      audioObject("music/Artist/01.mp3"),
+      audioObject("playlists/local.mp3"),
+    ],
+    env,
+  });
+
+  const html = await (
+    await call(worker, playlistPagePath({ key: "playlists/none.m3u", prefix: "playlists/" }), { env })
+  ).text();
+  assert.match(html, /bucket-root entries are disabled/);
+  assert.match(html, /1 queued for playback/);
+});
+
+test("a malformed PLAYLIST_ROOT_PREFIX fails closed instead of being normalized", async () => {
+  for (const value of ["/music", "music", "music/../", "music\\"]) {
+    const env = baseEnv({ PLAYLIST_ROOT_PREFIX: value });
+    const { worker } = build({ objects: playlistObjects(), env });
+
+    const browse = await call(worker, "/browse", { env });
+    assert.equal(browse.status, 503, value);
+    assert.match(await browse.text(), /playlist root is misconfigured/);
+
+    const playlist = await call(worker, playlistPagePath(), { env });
+    assert.equal(playlist.status, 503, value);
+
+    const play = await call(worker, playPath({ key: "albums/alpha/01-intro.mp3" }), { env });
+    assert.equal(play.status, 503, value);
+    assert.match((await play.json()).error, /misconfigured/);
+  }
+});
+
+test("the playlist download returns the original bytes as an attachment", async () => {
+  const text = "#EXTM3U\r\n#PLAYLIST: Bytes\r\n/music/Artist/01.mp3\r\n";
+  const { worker, memory, env } = build({
+    objects: [playlistObject("playlists/bytes.m3u", text), audioObject("music/Artist/01.mp3")],
+  });
+
+  const response = await call(worker, "/download-playlist?key=playlists%2Fbytes.m3u&prefix=playlists%2F", { env });
+  assert.equal(response.status, 200);
+  assert.match(response.headers.get("content-disposition"), /^attachment; filename="bytes\.m3u"/);
+  assert.equal(response.headers.get("content-type"), "text/plain; charset=utf-8");
+  assert.equal(response.headers.get("cache-control"), "no-store");
+  assert.equal(response.headers.get("referrer-policy"), "no-referrer");
+  assert.deepEqual(new Uint8Array(await response.arrayBuffer()), new TextEncoder().encode(text));
+  assert.equal(memory.calls.filter((call) => call.type === "readPlaylistObject").length, 1);
+  assert.equal(memory.calls.filter((call) => call.type === "headObject").length, 0, "the download never HEADs the playlist");
+});
+
+test("the playlist download validates its key like the page and needs authentication", async () => {
+  const { worker, memory, env } = build({ objects: playlistObjects() });
+
+  for (const path of [
+    "/download-playlist",
+    "/download-playlist?key=albums%2Falpha%2Flist.m3u",
+    "/download-playlist?key=albums%2Falpha%2Flist.mp3&prefix=albums%2Falpha%2F",
+    "/download-playlist?key=albums%2Falpha%2Fnested%2Flist.m3u&prefix=albums%2Falpha%2F",
+  ]) {
+    const response = await call(worker, path, { env });
+    assert.equal(response.status, 400, path);
+  }
+
+  const missing = await call(worker, "/download-playlist?key=albums%2Falpha%2Fmissing.m3u&prefix=albums%2Falpha%2F", { env });
+  assert.equal(missing.status, 404);
+
+  const unauthenticated = build({ objects: playlistObjects(), authenticate: async () => ({ ok: false, status: 401 }) });
+  const denied = await call(unauthenticated.worker, "/download-playlist?key=albums%2Falpha%2Flist.m3u&prefix=albums%2Falpha%2F", {
+    env: unauthenticated.env,
+  });
+  assert.equal(denied.status, 401);
+  assert.equal(unauthenticated.memory.calls.length, 0);
+
+  assert.equal(memory.calls.filter((call) => call.type === "headObject").length, 0);
 });
 
 test("the direct-child API contract is unchanged when playlist is absent or empty", async () => {

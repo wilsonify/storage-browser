@@ -2,12 +2,15 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  DEFAULT_PLAYLIST_ROOT_PREFIX,
   MAX_PLAYLIST_ENTRIES,
   PlaylistEncodingError,
   PlaylistError,
+  PlaylistRootPrefixError,
   decodePlaylistBytes,
   formatDuration,
   parsePlaylist,
+  parsePlaylistRootPrefix,
   resolveEntryPath,
   resolvePlaylist,
 } from "../src/m3u.mjs";
@@ -289,6 +292,137 @@ test("resolvePlaylist uses the filename fallback and keeps an empty playlist emp
 
   const noName = resolvePlaylist({ playlistKey: PLAYLIST_KEY, text: "01.mp3\n" });
   assert.equal(noName.name, "Playlist");
+});
+
+test("bucket-root entries resolve from the bucket root inside the permitted namespace", () => {
+  const playlistKey = "playlists/summer.m3u";
+
+  assert.deepEqual(resolved(playlistKey, "/music/Beatles, The/1964 - A Hard Day's Night/01 - A Hard Day's Night.mp3"), {
+    valid: true,
+    key: "music/Beatles, The/1964 - A Hard Day's Night/01 - A Hard Day's Night.mp3",
+  });
+  assert.deepEqual(resolveEntryPath(playlistKey, "/library/a.mp3", { rootPrefix: "library/" }), {
+    valid: true,
+    key: "library/a.mp3",
+  });
+  // Literal spaces, commas, apostrophes, `#` and `%` survive unchanged.
+  for (const path of [
+    "/music/Heart/Heart - Greatest Hits [1997]/01 - Crazy On You.mp3",
+    "/music/Arcade Fire, The/2004 - Funeral/01 - Neighborhood #1 (Tunnels).mp3",
+    "/music/100% Pure/01 - 100% Pure.mp3",
+    "/music/Herman's Hermits/01 - I'm Into Something Good.mp3",
+  ]) {
+    assert.deepEqual(resolveEntryPath(playlistKey, path), { valid: true, key: path.slice(1) });
+  }
+});
+
+test("bucket-root entries are refused outside the configured namespace", () => {
+  const playlistKey = "playlists/summer.m3u";
+
+  for (const path of [
+    "/museum/01.mp3",
+    "/music",
+    "/music2/01.mp3",
+    "/01.mp3",
+    "/other/01.mp3",
+  ]) {
+    const result = resolveEntryPath(playlistKey, path);
+    assert.equal(result.valid, false, path);
+    assert.match(result.reason, /permitted playlist root \(music\/\)/, path);
+  }
+
+  assert.deepEqual(resolveEntryPath(playlistKey, "/other/01.mp3", { rootPrefix: "library/" }), {
+    valid: false,
+    reason: "outside the permitted playlist root (library/)",
+  });
+});
+
+test("bucket-root entries keep every existing rejection", () => {
+  const playlistKey = "playlists/summer.m3u";
+
+  for (const path of [
+    "/music/../secret.mp3",
+    "/music/%2e%2e/secret.mp3",
+    "/music/%252e%252e%252fsecret.mp3",
+    "/%6dusic/01.mp3",
+    "//music/01.mp3",
+    "///music/01.mp3",
+    "/music//01.mp3",
+    "/music/./01.mp3",
+    "/music/",
+    "/music/01.wav",
+    "/music/01.m3u8",
+    "/music/01",
+    "/C:/music/01.mp3",
+    "/https://example.com/01.mp3",
+  ]) {
+    assert.equal(resolveEntryPath(playlistKey, path).valid, false, path);
+  }
+
+  // An encoded leading slash is not the documented root form.
+  assert.equal(resolveEntryPath(playlistKey, "%2Fmusic%2F01.mp3").valid, false);
+  // A literal percent stays literal, as in the relative form.
+  assert.equal(resolveEntryPath(playlistKey, "/music/100%25 Pure.mp3").key, "music/100%25 Pure.mp3");
+});
+
+test("an empty root prefix disables bucket-root entries but keeps relative ones", () => {
+  const playlistKey = "playlists/summer.m3u";
+
+  assert.deepEqual(resolveEntryPath(playlistKey, "/music/01.mp3", { rootPrefix: "" }), {
+    valid: false,
+    reason: "bucket-root entries are disabled",
+  });
+  assert.deepEqual(resolveEntryPath(playlistKey, "01.mp3", { rootPrefix: "" }), {
+    valid: true,
+    key: "playlists/01.mp3",
+  });
+});
+
+test("resolvePlaylist applies the root prefix per entry and keeps the file order", () => {
+  const playlist = resolvePlaylist({
+    playlistKey: "playlists/summer.m3u",
+    text: [
+      "#PLAYLIST: Summer",
+      "/music/Alpha/01 - One.mp3",
+      "local.mp3",
+      "/other/02.mp3",
+      "/music/Alpha/01 - One.mp3",
+    ].join("\n"),
+  });
+
+  assert.equal(playlist.name, "Summer");
+  assert.equal(playlist.folder, "playlists/");
+  assert.equal(playlist.sourceCount, 4);
+  assert.deepEqual(playlist.valid.map((entry) => entry.key), [
+    "music/Alpha/01 - One.mp3",
+    "playlists/local.mp3",
+    "music/Alpha/01 - One.mp3",
+  ]);
+  assert.equal(playlist.invalid.length, 1);
+  assert.match(playlist.invalid[0].reason, /permitted playlist root/);
+});
+
+test("parsePlaylistRootPrefix validates once without normalizing", () => {
+  assert.equal(DEFAULT_PLAYLIST_ROOT_PREFIX, "music/");
+  assert.equal(parsePlaylistRootPrefix(undefined), "music/");
+  assert.equal(parsePlaylistRootPrefix(null), "music/");
+  assert.equal(parsePlaylistRootPrefix(""), "");
+  assert.equal(parsePlaylistRootPrefix("music/"), "music/");
+  assert.equal(parsePlaylistRootPrefix("library/rock/"), "library/rock/");
+
+  for (const value of [
+    "/music/",
+    "music",
+    "music//",
+    "music/../",
+    "music/./",
+    "music\\rock\\",
+    "music/\u0001/",
+    5,
+    {},
+  ]) {
+    assert.throws(() => parsePlaylistRootPrefix(value), PlaylistRootPrefixError, String(value));
+  }
 });
 
 test("formatDuration renders MM:SS and H:MM:SS and hides unknown durations", () => {

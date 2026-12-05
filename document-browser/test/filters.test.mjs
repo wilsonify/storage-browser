@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import {
+  NO_EXTENSION,
   buildCursorClause,
   buildOrder,
   buildSavedSearchName,
@@ -46,6 +47,11 @@ test("parseFilters applies defaults and rejects nonsense", () => {
 
   assert.equal(parseFilters({ folder: "/School/2017/" }).folder, "School/2017");
   assert.throws(() => parseFilters({ folder: "../etc" }), /Invalid folder/);
+
+  // The UI's “no extension” option uses a sentinel; a real extension filter must
+  // stay distinguishable from the empty “any type” value.
+  assert.deepEqual(parseFilters({ extensions: NO_EXTENSION }).extensions, [NO_EXTENSION]);
+  assert.deepEqual(parseFilters({ extensions: `pdf,${NO_EXTENSION.toUpperCase()}` }).extensions, ["pdf", NO_EXTENSION]);
 });
 
 test("page size is clamped", () => {
@@ -73,6 +79,18 @@ test("the WHERE clause binds exclusion parameters first and never widens past th
   assert.match(where.sql, /d\.status = \?/);
   assert.match(where.sql, /instr\(d\.filename_norm, \?\) > 0/);
   assert.match(where.sql, /d\.extension IN \(\?, \?\)/);
+
+  const noExtension = buildWhere(parseFilters({ extensions: `pdf,${NO_EXTENSION}` }));
+  assert.match(noExtension.sql, /\(d\.extension IN \(\?\) OR d\.extension = ''\)/);
+  assert.deepEqual(noExtension.params, ["catalogued", "pdf"]);
+
+  // Sentinel alone takes the single-clause branch: no IN() placeholder, so the
+  // bound parameters must not include the sentinel itself.
+  const onlyNoExtension = buildWhere(parseFilters({ extensions: NO_EXTENSION }));
+  assert.match(onlyNoExtension.sql, /d\.extension = ''/);
+  assert.doesNotMatch(onlyNoExtension.sql, /IN \(/);
+  assert.deepEqual(onlyNoExtension.params, ["catalogued"]);
+  assert.match(filtersToQuery(parseFilters({ extensions: NO_EXTENSION })), /extensions=__none__/);
   assert.match(where.sql, /instr\(d\.object_key_norm, \?\) > 0/);
   assert.match(where.sql, /EXISTS \(SELECT 1 FROM document_tags dt2/);
   assert.match(where.sql, /d\.reviewed_at IS NULL/);

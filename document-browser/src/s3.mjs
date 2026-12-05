@@ -7,11 +7,17 @@
 // uploaded and organisation lives entirely in D1.
 
 import { GetObjectCommand, HeadObjectCommand, ListObjectsV2Command, S3Client } from "@aws-sdk/client-s3";
+import { createPresigner } from "./presign/index.mjs";
 
 // Workers Free allows 50 subrequests per invocation; the adapter keeps a lower
 // ceiling so a paginated sync cannot push one request over the platform limit.
 export const MAX_SUBREQUESTS_PER_INVOCATION = 20;
-export const LIST_PAGE_SIZE = 1000;
+// One sync invocation handles 250 objects. D1 rejects bursts that consume too
+// many resources in a ten-second window ("D1 DB is overloaded"), and a
+// 1,000-object page with its chunked upserts is large enough to trigger it.
+// 250 objects means one upsert batch per invocation; a full pass over the
+// current bucket is 24 paced requests instead of six.
+export const LIST_PAGE_SIZE = 250;
 
 export class BudgetExhaustedError extends Error {
   constructor() {
@@ -207,10 +213,10 @@ export class S3Adapter {
    * image viewer may ask for the whole object.
    */
   async getObject(key, { range = null } = {}) {
+    if (range) return this.getObjectRange(key, range);
+
     const safeKey = validateObjectKey(key);
-    const response = await this.send(
-      new GetObjectCommand({ Bucket: this.bucket, Key: safeKey, ...(range ? { Range: range } : {}) }),
-    );
+    const response = await this.send(new GetObjectCommand({ Bucket: this.bucket, Key: safeKey }));
 
     return {
       key: safeKey,
@@ -222,6 +228,62 @@ export class S3Adapter {
       etag: response.ETag || null,
       lastModified: response.LastModified ? new Date(response.LastModified).toISOString() : null,
       acceptRanges: response.AcceptRanges || "bytes",
+    };
+  }
+
+  /**
+   * Ranged reads use a presigned URL rather than the SDK.
+   *
+   * SigV4 signs every header the SDK puts on the request, `Range` included, and
+   * the Workers runtime rewrites request headers on the way out. S3 then sees a
+   * signed Range it did not receive and answers SignatureDoesNotMatch (403).
+   * A presigned URL signs only `host`, so the Range header travels — or, if a
+   * proxy drops it, S3 simply returns the whole object as 200.
+   */
+  async getObjectRange(key, range) {
+    const safeKey = validateObjectKey(key);
+    if (this.budget && !this.budget.take(1)) throw new BudgetExhaustedError();
+
+    const presigner = createPresigner({
+      bucket: this.bucket,
+      region: this.env.AWS_REGION || "us-east-1",
+      credentials: getCredentials(this.env),
+      endpoint: getEndpoint(this.env),
+    });
+    const url = await presigner.presignGet(safeKey, { expiresIn: 60 });
+    const response = await fetch(url, { headers: { Range: range } });
+
+    if (response.status === 416) {
+      return {
+        key: safeKey,
+        body: null,
+        status: 416,
+        contentRange: response.headers.get("content-range"),
+        contentLength: null,
+        contentType: null,
+        etag: null,
+        lastModified: null,
+        acceptRanges: "bytes",
+      };
+    }
+    if (!response.ok) {
+      const error = new Error(`GetObject failed with status ${response.status}`);
+      error.name = response.status === 404 ? "NoSuchKey" : "S3RequestError";
+      error.$metadata = { httpStatusCode: response.status };
+      throw error;
+    }
+
+    const length = response.headers.get("content-length");
+    return {
+      key: safeKey,
+      body: response.body,
+      status: response.status === 206 ? 206 : 200,
+      contentRange: response.headers.get("content-range"),
+      contentLength: length === null ? null : Number(length),
+      contentType: response.headers.get("content-type"),
+      etag: response.headers.get("etag"),
+      lastModified: response.headers.get("last-modified"),
+      acceptRanges: response.headers.get("accept-ranges") || "bytes",
     };
   }
 }

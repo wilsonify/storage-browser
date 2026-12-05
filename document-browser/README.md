@@ -28,7 +28,9 @@ Deeper documents:
   inbox, tags, correspondents, document types and saved searches.
 - **Filter** by filename/path/notes text, extension, MIME type, size, S3
   modification date, document date, tag (including descendants), correspondent,
-  type, inbox state and catalogued/missing status.
+  type, inbox state and catalogued/missing status. The extension filter accepts
+  `__none__` for objects with no filename extension; an empty value means any
+  type.
 - **Sort** by name, path, size, S3 date, document date or date added, with keyset
   paging that cannot repeat or skip a row.
 - **Tag** hierarchically (create, rename, move, merge, colour, describe), with
@@ -83,14 +85,16 @@ start a sync, or call it directly:
 curl -X POST http://127.0.0.1:8788/api/bucket/sync
 ```
 
-Each call advances one 1,000-object page and returns the page's counts. Repeat
-until `page.finished` is true.
+Each call advances one 250-object page and returns the page's counts. Repeat
+until `page.finished` is true. The page is deliberately small: D1 rejects bursts
+that consume too many resources in a ten-second window, so the UI paces calls and
+retries a `503 database_busy` page with backoff.
 
 ## Tests and checks
 
 ```bash
-npm test              # 123 unit and DB tests on node:sqlite (no network)
-npm run test:coverage # the same suite with an 80/80/80 gate (actual: 98.5 / 85.7 / 97.9)
+npm test              # 126 unit and DB tests on node:sqlite (no network)
+npm run test:coverage # the same suite with an 80/80/80 gate (actual: 98.5 / 84.9 / 98.0)
 npm run check:syntax  # parses every .mjs file, including public/ modules
 npm run check:deploy  # wrangler deploy --dry-run and a development-code leak check
 npm run test:e2e      # workerd + local D1 + SigV4-verifying mock S3 (54 checks)
@@ -153,14 +157,18 @@ fresh local SQLite database with the real migration:
 | Hidden by exclusion rules | 1,564 (1,558 under a `.git` segment, 6 under `keys/`) |
 | Catalogued rows | 4,298 |
 | Object bytes represented | 3.09 GB |
-| Sync pages (1,000 objects each) | 6 |
-| Database size after a full pass | 4,308,992 bytes (≈1.0 KB/row) |
-| Wall time, all six pages | 8.9 s (0.75–2.97 s per page, local SQLite + network) |
+| Sync pages (250 objects each) | 24 |
+| Database size after a full pass | 4,313,088 bytes (≈1.0 KB/row) |
+| Wall time, all 24 pages | 8.6 s (0.07–0.85 s per page, local SQLite + network) |
 
 Against D1 Free's 500 MB database and Workers Free's 100,000 requests/day, the
-catalogue uses under 1% of the database and six requests per full pass. The
+catalogue uses under 1% of the database and 24 requests per full pass. The
 database size is read from D1's `meta.size_after`, because `PRAGMA page_count` is
 not available in D1.
+
+The first production pass started before the page size was reduced: its first
+six pages held 1,000 objects and the remaining three held 250, so Settings shows
+9 page attempts for generation 1. A fresh pass at 250 objects takes 24 pages.
 
 ## Repository layout
 
@@ -184,7 +192,7 @@ document-browser/
 │   └── normalize.mjs            extensions, MIME types, preview kinds
 ├── scripts/                     check-syntax, coverage, check-deploy, vendor-pdfjs,
 │                                mock-s3, e2e, capacity-spike
-└── test/                        123 tests: auth, http, presign, s3, filters,
+└── test/                        126 tests: auth, http, presign, s3, filters,
                                  exclusions, catalog, sync, worker, routes
 ```
 

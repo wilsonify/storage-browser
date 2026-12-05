@@ -68,15 +68,17 @@ available in D1, so the catalogue records the size the platform reports.
 
 ## Sync state machine
 
-`advanceSync` does exactly one `ListObjectsV2` page (`MaxKeys: 1000`, no
-delimiter) per request.
+`advanceSync` does exactly one `ListObjectsV2` page (`MaxKeys: 250`, no
+delimiter) per request. The size is set by D1, not S3: a 1,000-object page writes
+enough in a few seconds to trip D1's ten-second resource window, so one
+invocation now handles a single 250-row upsert batch.
 
 1. Read `sync_state`.
 2. If `restart` was requested or the previous pass is not `running`, open a new
    generation: increment `generation`, clear the cursor and counters, set
    `started_at`. Otherwise continue from `cursor`.
 3. List one page. Filter excluded keys in JavaScript; count them only.
-4. Upsert the included objects in chunks of 250.
+4. Upsert the included objects (one 250-row batch for a full page).
 5. When the page is the last one, mark every catalogued row whose `generation`
    differs as `missing`.
 6. Write the cursor, status and counters back to `sync_state`.
@@ -84,14 +86,17 @@ delimiter) per request.
 Why every seen row is written each pass: the generation is what lets a completed
 pass identify rows the bucket no longer contains. Written rows are cheap metadata
 updates (≈4.3k against D1's 100k/day), and the counter is what the status line
-reports. A pass therefore costs `ceil(objects / 1000)` requests and the same
-number of D1 write batches.
+reports. A pass therefore costs `ceil(objects / 250)` requests and the same
+number of D1 write batches. The UI pauses briefly between pages and retries a
+`503 database_busy` page with backoff, so a full pass stays inside D1's limit.
 
-SQLite has no `ON CONFLICT` clause on `INSERT ... SELECT`, and a row-by-row upsert
-would exceed D1's 50-queries-per-invocation ceiling for a 1,000-object page. Each
-chunk is therefore two statements over the same JSON array:
+SQLite has no `ON CONFLICT` clause on `INSERT ... SELECT`, so each batch is three
+statements over the same JSON array — one indexed existence check that keeps the
+inserted/updated counters honest, then the two writes:
 
 ```sql
+SELECT object_key FROM documents WHERE bucket = ? AND object_key IN
+  (SELECT json_extract(value, '$.k') FROM json_each(?)) ;
 INSERT OR IGNORE INTO documents (...) SELECT ... FROM json_each(?) ;
 UPDATE documents AS d SET ... FROM json_each(?) AS j
   WHERE d.bucket = ? AND d.object_key = json_extract(j.value, '$.k') ;
@@ -160,7 +165,12 @@ be unreadable to JavaScript. Two paths therefore exist:
 
 - **Viewing**: `GET /api/documents/:id/content` streams the object through the
   Worker with `Range` passthrough. PDF.js asks for byte ranges; images ask for the
-  whole object. Responses carry `Content-Disposition` (inline only for PDF, raster
+  whole object. A whole-object read uses the SDK. A ranged read uses a 60-second
+  presigned URL and a plain `fetch` with the `Range` header: SigV4 signs every
+  header the SDK sends, `Range` included, and the Workers runtime rewrites
+  request headers, so S3 answered the SDK's ranged reads with
+  `SignatureDoesNotMatch`. A presigned URL signs only `host`, so the Range header
+  survives. Responses carry `Content-Disposition` (inline only for PDF, raster
   images and plain text/Markdown), `nosniff`, `no-store`, `Accept-Ranges` and a
   `default-src 'none'; sandbox` CSP so a hostile file cannot execute in this
   origin. HTML, XHTML, SVG and Office files are always attachments with an

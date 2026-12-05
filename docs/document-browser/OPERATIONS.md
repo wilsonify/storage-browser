@@ -67,9 +67,10 @@ intended fail-closed state, not a bug.
 - [ ] `/api/health` returns `{"ok":true,"service":"document-browser"}`.
 - [ ] Signed in, `/api/bucket/status` returns the bucket name, `readOnly: true`
       and a sync row with `status: "idle"`.
-- [ ] Start a sync from Settings; it advances six pages for the current bucket.
+- [ ] Start a sync from Settings; the current bucket takes 24 pages of 250.
 - [ ] `/api/documents` reports the catalogued count (see below).
-- [ ] Filter by extension and folder; open a PDF in the viewer; page through it.
+- [ ] Filter by extension (use `extensions=__none__` for files without one) and
+      folder; open a PDF in the viewer; page through it.
 - [ ] Create a tag, assign it to a document, filter by it.
 - [ ] Download an original; the presigned URL loads the file.
 - [ ] Search for a `.git` or `keys/` path; nothing appears.
@@ -77,12 +78,12 @@ intended fail-closed state, not a bug.
 
 ## Syncing
 
-`POST /api/bucket/sync` advances exactly one 1,000-object page and returns:
+`POST /api/bucket/sync` advances exactly one 250-object page and returns:
 
 ```json
 {
-  "sync": { "status": "running", "cursor": "…", "generation": 1, "objectsSeen": 1000, … },
-  "page": { "objects": 1000, "excluded": 0, "inserted": 1000, "updated": 0,
+  "sync": { "status": "running", "cursor": "…", "generation": 1, "objectsSeen": 250, … },
+  "page": { "objects": 250, "excluded": 0, "inserted": 250, "updated": 0,
             "missing": 0, "isTruncated": true, "finished": false }
 }
 ```
@@ -93,14 +94,18 @@ shows progress; a closed tab loses nothing because the cursor is in D1.
 - `{ "restart": true }` opens a new generation immediately instead of continuing.
 - A failed page returns `502`, records `status: "failed"` with a redacted reason
   and leaves the cursor unchanged; the next call resumes.
+- A page that D1 rejects for consuming too much in its ten-second window returns
+  `503 database_busy` with `Retry-After: 2`; the cursor is unchanged and the UI
+  retries with backoff. This is why pages hold 250 objects rather than 1,000.
 - A completed pass marks catalogued rows it did not see as `missing`. They are
   hidden by default, still tagged, and can be listed with `status=missing`. S3 is
   never modified.
 
-Full pass cost: `ceil(objects / 1000)` requests, the same number of D1 write
-batches of two statements each, and roughly one row write per object. For the
-current bucket that is six requests and ≈4.3k row writes, well inside Workers
-Free's 100,000 requests/day and D1 Free's 100,000 writes/day.
+Full pass cost: `ceil(objects / 250)` requests and one D1 upsert batch per
+request — an existence check plus the insert and update statements over that
+page's rows. For the current bucket that is 24 requests, inside Workers Free's
+100,000 requests/day; steady-state row writes are about one per catalogued row
+(≈4.3k), inside D1 Free's 100,000 writes/day.
 
 ## Measured capacity
 
@@ -113,10 +118,11 @@ database and prints JSON. Measured on 2026-12-05:
 | Hidden by default rules | 1,564 (1,558 `.git`, 6 `keys/`) | — |
 | Catalogued rows | 4,298 | — |
 | Object bytes represented | 3.09 GB | — |
-| Sync pages | 6 | 100,000 requests/day |
-| Database size after a full pass | 4,308,992 bytes | 500 MB |
+| Sync pages (250 objects) | 24 | 100,000 requests/day |
+| Production generation 1 page attempts | 9 (first six pages used the old 1,000-object size) | — |
+| Database size after a full pass | 4,313,088 bytes | 500 MB |
 | Bytes per row | ≈1,003 | 2 MB/row |
-| Wall time, six pages | 8.9 s (0.75–2.97 s/page) | 10 ms CPU/page target |
+| Wall time, 24 pages | 8.6 s (0.07–0.85 s/page) | 10 ms CPU/page target |
 
 The database overhead is under 1% of the free allowance, so tags, notes, saved
 searches and exclusion rules have ample room. The per-page wall time includes

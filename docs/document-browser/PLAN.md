@@ -51,7 +51,8 @@ numbers are in [OPERATIONS.md](OPERATIONS.md#measured-capacity).
 - Auth: `auth.mjs` copied verbatim with a provenance header; everything except
   `/api/health` and `OPTIONS` fails closed `401`/`503`. Metadata edits record
   `claims.sub`/email.
-- S3 read-only: ListObjectsV2 (1,000 per page, one page per sync call),
+- S3 read-only: ListObjectsV2 (250 per page after production D1 rejected
+  1,000-object bursts; one page per sync call),
   HeadObject, ranged GetObject. No bucket policy, CORS or IAM write changes.
 - Content: same-origin `/api/documents/:id/content` with Range passthrough for
   PDF.js and images (the bucket has no CORS). "Download original" uses a
@@ -107,7 +108,7 @@ Indexes: `filename_norm`, `object_key_norm`, `s3_last_modified`, `doc_date`,
 
 ## Sync
 
-- `POST /api/bucket/sync` advances exactly one 1,000-object page per call; the
+- `POST /api/bucket/sync` advances exactly one 250-object page per call; the
   client polls and repeats.
 - Resumable cursor plus a generation counter in `sync_state`.
 - Every seen row is written each pass so the generation can identify rows the
@@ -143,7 +144,8 @@ per-call CPU. Expectation was ≈5.9k rows and well under 100 MB against 500 MB.
 
 Measured result: 5,862 objects listed, 1,564 hidden by the default rules
 (1,558 under `.git`, 6 under `keys/`), 4,298 catalogued rows, 4.31 MB database,
-six pages. Details and the production measurement checklist are in
+24 pages of 250 (the page shrank after production D1 rejected 1,000-object
+bursts). Details and the production measurement checklist are in
 [OPERATIONS.md](OPERATIONS.md#measured-capacity).
 
 ## Tests and gates

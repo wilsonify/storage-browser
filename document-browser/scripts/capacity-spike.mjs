@@ -65,7 +65,8 @@ while (!finished) {
   const elapsed = Date.now() - pageStarted;
   pages.push({ page: pages.length + 1, objects: last.page.objects, excluded: last.page.excluded, inserted: last.page.inserted, ms: elapsed });
   finished = last.page.finished;
-  if (pages.length > 20) throw new Error("sync did not finish in 20 pages");
+  // 250 objects per page: allow a bucket of 100,000 objects before giving up.
+  if (pages.length > 400) throw new Error("sync did not finish in 400 pages");
 }
 
 const elapsedMs = Date.now() - startedAt;

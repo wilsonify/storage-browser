@@ -28,7 +28,11 @@ function statusLine(text) {
   return line;
 }
 
-export async function mountPdfViewer(host, { documentId, filename, onDownload, onStatus = () => {} }) {
+function failureText(error) {
+  return `This page could not be rendered (${error?.message || "unknown error"}). Download the original instead.`;
+}
+
+export async function mountPdfViewer(host, { documentId, onDownload, onStatus = () => {} }) {
   host.replaceChildren();
 
   const toolbar = document.createElement("div");
@@ -169,6 +173,14 @@ export async function mountPdfViewer(host, { documentId, filename, onDownload, o
     }
   }
 
+  function renderFailure(error) {
+    // A malformed page must leave a usable toolbar, not a stuck “Loading”:
+    // report it and keep the Download button reachable.
+    status.textContent = failureText(error);
+    updateControls();
+    onStatus({ error: true });
+  }
+
   async function render() {
     if (!pdf || destroyed) return;
     if (renderTask) {
@@ -180,8 +192,21 @@ export async function mountPdfViewer(host, { documentId, filename, onDownload, o
       renderTask = null;
     }
 
-    const page = await pdf.getPage(pageNumber);
-    const viewport = page.getViewport({ scale, rotation });
+    let page;
+    try {
+      page = await pdf.getPage(pageNumber);
+    } catch (error) {
+      // A damaged page tree fails here rather than in the render task.
+      renderFailure(error);
+      return;
+    }
+    let viewport;
+    try {
+      viewport = page.getViewport({ scale, rotation });
+    } catch (error) {
+      renderFailure(error);
+      return;
+    }
     const ratio = Math.min(2, window.devicePixelRatio || 1);
 
     canvas.width = Math.floor(viewport.width * ratio);
@@ -190,6 +215,10 @@ export async function mountPdfViewer(host, { documentId, filename, onDownload, o
     canvas.style.height = `${Math.floor(viewport.height)}px`;
 
     const context = canvas.getContext("2d", { alpha: false });
+    if (!context) {
+      renderFailure(new Error("Canvas 2D is unavailable"));
+      return;
+    }
     context.setTransform(1, 0, 0, 1, 0, 0);
     context.fillStyle = "#ffffff";
     context.fillRect(0, 0, canvas.width, canvas.height);
@@ -199,13 +228,19 @@ export async function mountPdfViewer(host, { documentId, filename, onDownload, o
     try {
       await renderTask.promise;
     } catch (error) {
-      if (error?.name !== "RenderingCancelledException") throw error;
+      if (error?.name === "RenderingCancelledException") return;
+      renderFailure(error);
       return;
     } finally {
       renderTask = null;
     }
 
-    await drawHighlights(page, viewport);
+    try {
+      await drawHighlights(page, viewport);
+    } catch {
+      // Highlighting is decorative; a text-extraction failure must not hide a
+      // page that already painted successfully.
+    }
     updateControls();
     status.textContent = `Page ${pageNumber} of ${pdf.numPages}`;
     onStatus({ page: pageNumber, pages: pdf.numPages });
@@ -215,7 +250,9 @@ export async function mountPdfViewer(host, { documentId, filename, onDownload, o
     if (!pdf) return;
     const next = Math.min(pdf.numPages, Math.max(1, Math.trunc(target) || 1));
     if (next === pageNumber) {
-      updateControls();
+      // A search on the visible page still needs a render so its highlights
+      // are drawn (and a new term clears the previous term's marks).
+      await render();
       return;
     }
     pageNumber = next;
@@ -232,31 +269,37 @@ export async function mountPdfViewer(host, { documentId, filename, onDownload, o
     const total = Math.min(pdf.numPages, MAX_THUMBNAILS);
     for (let index = 1; index <= total; index += 1) {
       if (destroyed) return;
-      const page = await pdf.getPage(index);
-      const viewport = page.getViewport({ scale: 0.18, rotation: 0 });
-      const thumbCanvas = document.createElement("canvas");
-      const ratio = Math.min(2, window.devicePixelRatio || 1);
-      thumbCanvas.width = Math.floor(viewport.width * ratio);
-      thumbCanvas.height = Math.floor(viewport.height * ratio);
-      const context = thumbCanvas.getContext("2d", { alpha: false });
-      context.fillStyle = "#ffffff";
-      context.fillRect(0, 0, thumbCanvas.width, thumbCanvas.height);
-      await page.render({ canvasContext: context, viewport, transform: [ratio, 0, 0, ratio, 0, 0] }).promise;
+      try {
+        const page = await pdf.getPage(index);
+        const viewport = page.getViewport({ scale: 0.18, rotation: 0 });
+        const thumbCanvas = document.createElement("canvas");
+        const ratio = Math.min(2, window.devicePixelRatio || 1);
+        thumbCanvas.width = Math.floor(viewport.width * ratio);
+        thumbCanvas.height = Math.floor(viewport.height * ratio);
+        const context = thumbCanvas.getContext("2d", { alpha: false });
+        context.fillStyle = "#ffffff";
+        context.fillRect(0, 0, thumbCanvas.width, thumbCanvas.height);
+        await page.render({ canvasContext: context, viewport, transform: [ratio, 0, 0, ratio, 0, 0] }).promise;
 
-      const thumb = document.createElement("button");
-      thumb.type = "button";
-      thumb.className = "thumb";
-      thumb.title = `Page ${index}`;
-      thumb.setAttribute("aria-label", `Go to page ${index}`);
-      thumb.setAttribute("aria-current", index === pageNumber ? "true" : "false");
-      thumb.dataset.page = String(index);
-      thumb.append(thumbCanvas);
-      thumb.addEventListener("click", () => {
-        void goTo(index);
-        for (const other of thumbStrip.querySelectorAll(".thumb")) other.setAttribute("aria-current", "false");
-        thumb.setAttribute("aria-current", "true");
-      });
-      thumbStrip.append(thumb);
+        const thumb = document.createElement("button");
+        thumb.type = "button";
+        thumb.className = "thumb";
+        thumb.title = `Page ${index}`;
+        thumb.setAttribute("aria-label", `Go to page ${index}`);
+        thumb.setAttribute("aria-current", index === pageNumber ? "true" : "false");
+        thumb.dataset.page = String(index);
+        thumb.append(thumbCanvas);
+        thumb.addEventListener("click", () => {
+          void goTo(index);
+          for (const other of thumbStrip.querySelectorAll(".thumb")) other.setAttribute("aria-current", "false");
+          thumb.setAttribute("aria-current", "true");
+        });
+        thumbStrip.append(thumb);
+      } catch {
+        // One damaged page (bad /Pages tree, undecodable image) must not abort
+        // the rest of the thumbnail strip.
+        continue;
+      }
     }
   }
 
@@ -281,6 +324,8 @@ export async function mountPdfViewer(host, { documentId, filename, onDownload, o
     hits.replaceChildren();
     hits.hidden = true;
     searchMatches = [];
+    // Clear the previous term's marks even when the new term has no hits.
+    overlay.replaceChildren();
 
     if (!query || !pdf) {
       await render();
@@ -293,7 +338,13 @@ export async function mountPdfViewer(host, { documentId, filename, onDownload, o
 
     for (let index = 1; index <= pdf.numPages; index += 1) {
       if (destroyed) return;
-      const text = await pageText(index);
+      let text;
+      try {
+        text = await pageText(index);
+      } catch {
+        // A malformed page cannot be searched; keep looking at the others.
+        continue;
+      }
       const lower = text.toLowerCase();
       let at = lower.indexOf(needle);
       let count = 0;
@@ -356,8 +407,9 @@ export async function mountPdfViewer(host, { documentId, filename, onDownload, o
       return { destroy() {} };
     }
     scale = fitInitialScale(await pdf.getPage(1));
+    // render() owns the status line, including a failure message; overwriting it
+    // here would hide a failed first page behind a cheerful “Page 1 of N”.
     await render();
-    status.textContent = `Page 1 of ${pdf.numPages}`;
     void buildThumbnails();
   } catch (error) {
     root.replaceChildren(statusLine(`This PDF could not be rendered (${error?.message || "unknown error"}). Download the original instead.`));

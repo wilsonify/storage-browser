@@ -64,3 +64,14 @@ audio-browser/wrangler.e2e.jsonc
 audio-browser/coverage/
 audio-browser/.wrangler/
 
+# document-browser local Worker configuration (copy the .example files)
+document-browser/wrangler.jsonc
+document-browser/wrangler.dev.jsonc
+document-browser/wrangler.e2e.jsonc
+document-browser/wrangler.e2e-production.jsonc
+document-browser/.dev.vars
+
+# document-browser coverage report and dry-run/e2e bundles (regenerated)
+document-browser/coverage/
+document-browser/.wrangler/
+

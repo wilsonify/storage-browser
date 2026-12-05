@@ -22,6 +22,9 @@ export const MAX_SEARCH_TERMS = 8;
 export const MAX_FILTER_TAGS = 20;
 export const MAX_SAVED_SEARCHES = 50;
 
+/** Sentinel the UI uses to ask for objects whose filename has no extension. */
+export const NO_EXTENSION = "__none__";
+
 export const FILTER_KEYS = [
   "q",
   "folder",
@@ -98,7 +101,9 @@ export function parseFilters(input = {}, { allowUnknown = false } = {}) {
   const q = source.q === undefined || source.q === null ? "" : String(source.q).trim();
   if (q.length > 200) throw new ValidationError("Search text must be at most 200 characters");
 
-  const extensions = parseList(source.extensions).map(normalizeExtension).filter(Boolean);
+  const extensions = parseList(source.extensions)
+    .map((value) => (value.toLowerCase() === NO_EXTENSION ? NO_EXTENSION : normalizeExtension(value)))
+    .filter(Boolean);
   if (extensions.length > MAX_SEARCH_TERMS) {
     throw new ValidationError(`At most ${MAX_SEARCH_TERMS} file extensions may be filtered at once`);
   }
@@ -250,9 +255,14 @@ export function buildWhere(filters, { exclusions = { sql: "", params: [] }, tagI
   }
 
   if (filters.extensions.length) {
-    const placeholders = filters.extensions.map(() => "?").join(", ");
-    clauses.push(`d.extension IN (${placeholders})`);
-    params.push(...filters.extensions);
+    const named = filters.extensions.filter((extension) => extension !== NO_EXTENSION);
+    const parts = [];
+    if (named.length) {
+      parts.push(`d.extension IN (${named.map(() => "?").join(", ")})`);
+      params.push(...named);
+    }
+    if (filters.extensions.includes(NO_EXTENSION)) parts.push("d.extension = ''");
+    clauses.push(parts.length > 1 ? `(${parts.join(" OR ")})` : parts[0]);
   }
 
   if (filters.mimeType) {

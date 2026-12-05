@@ -25,7 +25,8 @@ export function normalizePattern(kind, value) {
   if (!pattern) throw new Error("Exclusion pattern is required");
   if (pattern.includes("\0")) throw new Error("Exclusion pattern contains invalid characters");
   // A pattern is a literal, never a glob or a regular expression: `*` would
-  // silently widen what is hidden, so it is rejected rather than interpreted.
+  // silently widen what is hidden, so it is rejected rather than interpreted
+  // (the API enforces that in catalog.mjs before this function runs).
   if (kind === "suffix") pattern = pattern.replace(/^\/+/, "");
   return pattern.toLowerCase();
 }

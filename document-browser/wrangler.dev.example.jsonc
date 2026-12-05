@@ -1,0 +1,42 @@
+// Local development configuration. Copy to wrangler.dev.jsonc (gitignored).
+//
+// It points at src/dev-entry.mjs, which injects a fixed local caller and refuses
+// non-loopback hosts. The production entry never imports it.
+//
+// AWS credentials belong in .dev.vars (also gitignored), not in this file.
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "document-browser-dev",
+  "main": "./src/dev-entry.mjs",
+  "compatibility_date": "2025-09-24",
+  "compatibility_flags": ["nodejs_compat"],
+  "alias": {
+    "@aws-sdk/xml-builder": "@aws-sdk/xml-builder/dist-cjs/index.js"
+  },
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS",
+    "run_worker_first": true
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "document-browser-dev",
+      "database_id": "00000000-0000-0000-0000-000000000000",
+      "migrations_dir": "./migrations"
+    }
+  ],
+  "vars": {
+    "DOCUMENT_BROWSER_BUCKET": "064592191516-docs",
+    "ALLOWED_BUCKETS": "064592191516-docs",
+    "AWS_REGION": "us-east-1",
+    "S3_ENDPOINT": ""
+  },
+  "dev": {
+    "port": 8788,
+    "ip": "127.0.0.1"
+  },
+  "observability": {
+    "enabled": true
+  }
+}

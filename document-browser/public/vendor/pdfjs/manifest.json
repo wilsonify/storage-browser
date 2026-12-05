@@ -1,0 +1,18 @@
+{
+  "package": "pdfjs-dist",
+  "version": "4.10.38",
+  "files": {
+    "pdf.min.mjs": {
+      "sha256": "27fc2a057a00f92a4334ad06e17dbd7259912954e9fb7f76400bcca5fd190a9c",
+      "bytes": 352645
+    },
+    "pdf.worker.min.mjs": {
+      "sha256": "1baa1844c89c80a5b2797c916e75ab29254be46d8e9cb53cb6364d7aad84be36",
+      "bytes": 1375838
+    },
+    "LICENSE": {
+      "sha256": "0d542e0c8804e39aa7f37eb00da5a762149dc682d7829451287e11b938e94594",
+      "bytes": 10174
+    }
+  }
+}

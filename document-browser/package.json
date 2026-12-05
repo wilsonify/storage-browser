@@ -1,0 +1,34 @@
+{
+  "name": "document-browser",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.8.0"
+  },
+  "scripts": {
+    "test": "node --test",
+    "test:coverage": "node scripts/coverage.mjs",
+    "check:syntax": "node scripts/check-syntax.mjs",
+    "check:deploy": "node scripts/check-deploy.mjs",
+    "test:e2e": "node scripts/e2e.mjs",
+    "spike": "node scripts/capacity-spike.mjs",
+    "verify": "npm run check:syntax && npm run test:coverage && npm run check:deploy",
+    "vendor:pdfjs": "node scripts/vendor-pdfjs.mjs",
+    "dev": "wrangler dev --local --config wrangler.dev.jsonc",
+    "deploy": "wrangler deploy",
+    "db:migrate:local": "wrangler d1 migrations apply document-browser --local",
+    "db:migrate:remote": "wrangler d1 migrations apply document-browser --remote"
+  },
+  "dependencies": {
+    "@aws-sdk/client-s3": "^3.1185.0"
+  },
+  "devDependencies": {
+    "@aws-crypto/sha256-js": "^5.2.0",
+    "@aws-sdk/s3-request-presigner": "^3.1185.0",
+    "@smithy/hash-node": "^4.5.2",
+    "@smithy/protocol-http": "^5.6.2",
+    "@smithy/signature-v4": "^5.7.6",
+    "pdfjs-dist": "4.10.38",
+    "wrangler": "^4.171.0"
+  }
+}

@@ -1,0 +1,44 @@
+// Template for the first deployment. Copy to wrangler.jsonc (gitignored), run
+// `npx wrangler d1 create document-browser`, and paste the returned database_id
+// below. Nothing account-specific is committed here, and AWS keys are Worker
+// secrets, never vars.
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "document-browser",
+  "main": "./src/worker.mjs",
+  "compatibility_date": "2025-09-24",
+  "compatibility_flags": ["nodejs_compat"],
+  "alias": {
+    "@aws-sdk/xml-builder": "@aws-sdk/xml-builder/dist-cjs/index.js"
+  },
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS",
+    "run_worker_first": true
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "document-browser",
+      "database_id": "00000000-0000-0000-0000-000000000000",
+      "migrations_dir": "./migrations"
+    }
+  ],
+  "vars": {
+    "DOCUMENT_BROWSER_BUCKET": "064592191516-docs",
+    "ALLOWED_BUCKETS": "064592191516-docs",
+    "AWS_REGION": "us-east-1",
+    "S3_ENDPOINT": "",
+    // While either Access value is empty, every route except /api/health fails
+    // closed with 503. Both are public identifiers, not secrets.
+    "ACCESS_TEAM_DOMAIN": "",
+    "ACCESS_AUD": ""
+  },
+  "observability": {
+    "enabled": true
+  },
+  "dev": {
+    "port": 8788,
+    "ip": "127.0.0.1"
+  }
+}

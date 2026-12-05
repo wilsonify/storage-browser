@@ -11,7 +11,7 @@
 // Range support, because this bucket has no CORS configuration and a cross-origin
 // fetch of a presigned URL would be unreadable to JavaScript.
 
-import { json, notFound, parseRangeHeader, rangeNotSatisfiable, readJson, rejectUnknownKeys, requireId } from "./http.mjs";
+import { isDatabaseBusy, json, notFound, parseRangeHeader, rangeNotSatisfiable, readJson, rejectUnknownKeys, requireId } from "./http.mjs";
 import { createPresigner } from "./presign/index.mjs";
 import { isExcludedKey } from "./exclusions.mjs";
 import {
@@ -179,8 +179,26 @@ export async function handleApi({ request, env, url, path, claims, getS3, now = 
       const result = await advanceSync({ db, s3: getS3(), now, restart });
       return json(result, 202);
     } catch (error) {
-      const row = await failSync(db, error, now);
-      return json({ error: "sync_failed", message: "The sync page failed; the cursor is unchanged.", sync: syncView(row) }, 502);
+      // Recording the failure needs D1 too, and an overloaded database can reject
+      // that write as well. It must never mask the original error or turn a
+      // retryable page into an opaque 500.
+      let row = null;
+      try {
+        row = await failSync(db, error, now);
+      } catch {
+        /* the cursor is still unchanged, so the client can retry this page */
+      }
+      if (isDatabaseBusy(error)) {
+        return json(
+          { error: "database_busy", message: "The catalog database is busy; retry this page in a moment.", retryAfterSeconds: 2, ...(row ? { sync: syncView(row) } : {}) },
+          503,
+          { "Retry-After": "2" },
+        );
+      }
+      return json(
+        { error: "sync_failed", message: "The sync page failed; the cursor is unchanged.", ...(row ? { sync: syncView(row) } : {}) },
+        502,
+      );
     }
   }
 
@@ -269,6 +287,11 @@ export async function handleApi({ request, env, url, path, claims, getS3, now = 
   const documentNotesMatch = /^\/api\/documents\/(\d+)\/notes$/.exec(path);
   if (documentNotesMatch) {
     const id = requireId(documentNotesMatch[1], "document id");
+    // Notes are a subresource of a visible document; an excluded row must not
+    // leak its notes or accept new ones by enumerable id.
+    if (!(await getDocument(db, id, { includeMissing: true }))) {
+      return notFound("That document is not in the catalog.");
+    }
     if (method === "GET") return json({ notes: await listNotes(db, id) });
     if (method === "POST") {
       const body = await readJson(request);
@@ -365,9 +388,14 @@ export async function handleApi({ request, env, url, path, claims, getS3, now = 
     if (method === "PATCH") {
       const body = await readJson(request);
       rejectUnknownKeys(body, ["body"]);
-      return json({ note: await updateNote(db, id, body) });
+      const note = await updateNote(db, id, body);
+      if (!note) return notFound("That note is not available.");
+      return json({ note });
     }
-    if (method === "DELETE") return json({ deleted: await deleteNote(db, id) });
+    if (method === "DELETE") {
+      if (!(await deleteNote(db, id))) return notFound("That note is not available.");
+      return json({ deleted: true });
+    }
   }
 
   if (path === "/api/saved-searches" && method === "GET") return json({ savedSearches: await listSavedSearches(db) });

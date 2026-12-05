@@ -22,6 +22,7 @@ function makeAdapter(seed = []) {
     uploads: [],
     headCalls: [],
     bigFolderKeys: null,
+    uploadError: null,
 
     withBudget(budget) {
       this.budget = budget;
@@ -95,10 +96,11 @@ function makeAdapter(seed = []) {
       };
     },
 
-    async uploadObject({ key, body, contentType }) {
+    async uploadObject({ key, body, contentType, ifNoneMatch }) {
       this.spend();
       this.calls.upload += 1;
-      this.uploads.push({ key, bytes: body, contentType });
+      this.uploads.push({ key, bytes: body, contentType, ifNoneMatch });
+      if (this.uploadError) throw this.uploadError;
       this.objects.set(key, { key, bytes: body });
       return { bucket: BUCKET, key, uploaded: true };
     },
@@ -220,7 +222,12 @@ test("health, capabilities and unknown paths do not require authentication", asy
 
   const capabilities = await call(handler, "/api/capabilities");
   assert.equal(capabilities.status, 200);
-  assert.deepEqual(capabilities.body, { uploads: true, batchOperations: true, folderOperations: true });
+  assert.deepEqual(capabilities.body, {
+    uploads: true,
+    batchOperations: true,
+    folderOperations: true,
+    maxUploadBytes: 50 * 1024 * 1024,
+  });
 
   const page = await call(handler, "/index.html");
   assert.equal(page.status, 404);
@@ -369,6 +376,92 @@ test("raw upload stores exactly the received bytes and content type", async () =
   assert.equal(adapter.uploads.length, 1);
   assert.equal(Buffer.from(adapter.uploads[0].bytes).toString(), "hello");
   assert.equal(adapter.uploads[0].contentType, "text/plain");
+  assert.equal(adapter.uploads[0].ifNoneMatch, undefined, "no condition means a plain overwrite");
+});
+
+test("raw upload stores percent and non-ASCII keys exactly once-decoded", async () => {
+  const adapter = makeAdapter();
+  const { handler } = makeHandler(adapter);
+
+  // A bare "%" used to throw in a second decodeURIComponent and surface as 500,
+  // and a key that looked like an escape was silently rewritten.
+  for (const key of ["qa/üñï #1 100% + file.txt", "qa/%41.txt"]) {
+    const response = await handler.fetch(new Request(
+      `https://app.test/api/upload?bucket=${BUCKET}&key=${encodeURIComponent(key)}&contentType=text%2Fplain`,
+      { method: "PUT", body: "unicode" },
+    ), {}, { waitUntil() {} });
+
+    assert.equal(response.status, 200, `key ${key} should upload`);
+  }
+
+  assert.deepEqual(adapter.uploads.map((entry) => entry.key), ["qa/üñï #1 100% + file.txt", "qa/%41.txt"]);
+  assert.equal(adapter.objects.has("qa/%41.txt"), true);
+});
+
+test("conditional upload forwards only the wildcard and reports an existing key as 409", async () => {
+  const adapter = makeAdapter();
+  const { handler } = makeHandler(adapter);
+
+  const created = await call(handler, `/api/upload?bucket=${BUCKET}&key=${encodeURIComponent("qa/new.txt")}`, {
+    method: "PUT",
+    headers: { "If-None-Match": "*" },
+    body: "hello",
+  });
+  assert.equal(created.status, 200);
+  assert.deepEqual(created.body, { bucket: BUCKET, key: "qa/new.txt", uploaded: true });
+  assert.equal(adapter.uploads[0].ifNoneMatch, "*");
+  assert.equal(adapter.calls.upload, 1);
+
+  for (const invalidCondition of ['"abc"', "W/\"abc\"", "* , \"abc\""]) {
+    const invalid = await call(handler, `/api/upload?bucket=${BUCKET}&key=${encodeURIComponent("qa/new.txt")}`, {
+      method: "PUT",
+      headers: { "If-None-Match": invalidCondition },
+      body: "hello",
+    });
+    assert.equal(invalid.status, 400);
+    assert.equal(invalid.body.error, 'Invalid If-None-Match: only "*" is supported');
+  }
+  assert.equal(adapter.calls.upload, 1, "an unsupported condition never reaches the adapter");
+
+  const precondition = new Error("At least one of the pre-conditions you specified did not hold");
+  precondition.name = "PreconditionFailed";
+  precondition.$metadata = { httpStatusCode: 412 };
+  adapter.uploadError = precondition;
+  const conflict = await call(handler, `/api/upload?bucket=${BUCKET}&key=${encodeURIComponent("qa/new.txt")}`, {
+    method: "PUT",
+    headers: { "If-None-Match": "*" },
+    body: "hello",
+  });
+  assert.equal(conflict.status, 409);
+  assert.deepEqual(conflict.body, { error: "A file with this key already exists." });
+
+  const racing = new Error("conflicting operation");
+  racing.name = "ConditionalRequestConflict";
+  racing.$metadata = { httpStatusCode: 409 };
+  adapter.uploadError = racing;
+  const race = await call(handler, `/api/upload?bucket=${BUCKET}&key=${encodeURIComponent("qa/new.txt")}`, {
+    method: "PUT",
+    headers: { "If-None-Match": "*" },
+    body: "hello",
+  });
+  assert.equal(race.status, 409);
+  assert.equal(race.body.error, "A file with this key already exists.");
+});
+
+test("a conditional upload still requires authentication", async () => {
+  const adapter = makeAdapter();
+  const handler = createHandler({
+    createAdapter: () => adapter,
+    authenticate: async () => ({ ok: false, status: 401 }),
+  });
+
+  const response = await handler.fetch(new Request(
+    `https://app.test/api/upload?bucket=${BUCKET}&key=${encodeURIComponent("qa/anon.txt")}`,
+    { method: "PUT", headers: { "If-None-Match": "*" }, body: "x" },
+  ), {}, { waitUntil() {} });
+
+  assert.equal(response.status, 401);
+  assert.equal(adapter.calls.upload, 0);
 });
 
 test("multipart upload accepts the documented field aliases", async () => {

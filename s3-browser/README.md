@@ -323,8 +323,17 @@ static asset, and only `/api/*` requests run code.
 - The operation queue is module-local memory. Queued work, progress and history
   are not durable: they are lost on isolate eviction, restart or redeploy and are
   not shared between isolates. Do not treat a queued operation as durable work.
-- The Worker accepts Upload/Download operations but the served UI performs
-  downloads only; uploads are an API capability.
+- Uploads are single-request `PUT`s capped at 50 MiB per file. There is no
+  resumable or multipart upload, so a very large file or a flaky connection means
+  starting that file again. The cap is advertised by `/api/capabilities` and
+  checked before a file is sent.
+- Upload batches live in the open tab: progress, history and per-file results are
+  lost on reload and are not shared between tabs. "Skip files that already exist"
+  is decided by a `HeadObject` (HEAD) check per file, with
+  `If-None-Match: *` as an additional atomic guard where the provider honours it
+  (`412` is reported as skipped); overwriting is still the default.
+- A dropped empty folder is reported as skipped, not created: S3 has no directory
+  objects, so creating one would add a marker object the user did not ask for.
 - Downloads are full-object responses. Range requests (seeking inside large media)
   are not supported.
 - The local Node server and the Worker have different credential sources and
@@ -354,6 +363,11 @@ static asset, and only `/api/*` requests run code.
   Worker state has a different lifetime)
 - Move files and folders via copy-then-delete; review errors and partial results
   rather than assuming a move is atomic
+- Upload files and whole folders by drag and drop or file picker, preserving the
+  dropped folder's own level under the current prefix; a docked panel shows the
+  destination, overall progress, the current file, per-file status, and a
+  completion summary with the exact object keys, retry for failures, copyable keys
+  and a jump to the destination
 - Drag/drop, right-click context menu, multi-select, and Explorer-like keyboard shortcuts
 - Back / Forward / Up / Refresh navigation
 - Operations panel with queued/running/completed/failed states and retry

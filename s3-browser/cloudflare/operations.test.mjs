@@ -10,6 +10,8 @@ function makeAdapter(seed = []) {
   const objects = new Map(seed.map((key) => [key, { key }]));
   const adapter = {
     objects,
+    uploads: [],
+    headCalls: [],
     calls: { list: 0, copy: 0, delete: 0 },
     failCopy: new Set(),
     failDelete: new Set(),
@@ -61,11 +63,13 @@ function makeAdapter(seed = []) {
     },
 
     async headObject(_bucket, key) {
+      this.headCalls.push(key);
       return this.objects.has(key) ? { exists: true, size: this.objects.get(key).size ?? 0 } : { exists: false, size: null };
     },
 
-    async uploadObject({ key }) {
+    async uploadObject({ key, ifNoneMatch }) {
       this.spend();
+      this.uploads.push({ key, ifNoneMatch });
       this.objects.set(key, { key });
       return { key, uploaded: true };
     },
@@ -291,6 +295,21 @@ test("raw upload rejects bodies over the size cap before reaching S3", async () 
   assert.equal(response.status, 413);
   assert.equal(adapter.calls.list, 0);
   assert.equal(adapter.objects.size, 0);
+});
+
+test("a conditional upload is one S3 call and never probes the key first", async () => {
+  const adapter = makeAdapter();
+  const handler = makeHandler(adapter);
+
+  const response = await handler.fetch(new Request(
+    `https://app.test/api/upload?bucket=${BUCKET}&key=${encodeURIComponent("qa/cond.txt")}`,
+    { method: "PUT", headers: { "If-None-Match": "*" }, body: "hello" },
+  ), {}, { waitUntil() {} });
+
+  assert.equal(response.status, 200);
+  assert.deepEqual(adapter.uploads, [{ key: "qa/cond.txt", ifNoneMatch: "*" }]);
+  assert.deepEqual(adapter.headCalls, [], "the condition is enforced by S3, not by a HEAD");
+  assert.equal(adapter.objects.has("qa/cond.txt"), true);
 });
 
 test("raw upload stores the object and reports its key", async () => {

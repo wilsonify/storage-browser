@@ -426,7 +426,7 @@ export class AwsS3WorkerAdapter {
     return { deleted, errors };
   }
 
-  async uploadObject({ bucket, key, body, contentType }) {
+  async uploadObject({ bucket, key, body, contentType, ifNoneMatch }) {
     const safeBucket = this.resolveBucket(bucket);
     const safeKey = validateObjectKey(key);
 
@@ -435,6 +435,9 @@ export class AwsS3WorkerAdapter {
       Key: safeKey,
       Body: body,
       ContentType: contentType || "application/octet-stream",
+      // Only the wildcard condition is supported: create the key, but never
+      // replace an existing object. Without it the request is a plain overwrite.
+      ...(ifNoneMatch ? { IfNoneMatch: ifNoneMatch } : {}),
     }));
 
     return { bucket: safeBucket, key: safeKey, uploaded: true };

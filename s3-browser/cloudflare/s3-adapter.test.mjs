@@ -81,3 +81,16 @@ test("copyKey validates keys before signing a request", async () => {
   await assert.rejects(() => adapter.copyKey("test-bucket", "qa/../secret", "qa/out.txt"), /Invalid key/);
   assert.equal(client.calls.length, 0);
 });
+
+test("uploadObject forwards the wildcard condition only when it is supplied", async () => {
+  const client = makeClient(() => ({}));
+  const adapter = new AwsS3WorkerAdapter(env, { client });
+
+  await adapter.uploadObject({ bucket: "test-bucket", key: "qa/plain.txt", body: "hi", contentType: "text/plain" });
+  assert.equal(Object.hasOwn(client.calls[0].input, "IfNoneMatch"), false, "an unconditional upload must not send a condition");
+  assert.equal(client.calls[0].input.ContentType, "text/plain");
+
+  await adapter.uploadObject({ bucket: "test-bucket", key: "qa/cond.txt", body: "hi", ifNoneMatch: "*" });
+  assert.equal(client.calls[1].input.IfNoneMatch, "*");
+  assert.equal(client.calls[1].input.ContentType, "application/octet-stream");
+});

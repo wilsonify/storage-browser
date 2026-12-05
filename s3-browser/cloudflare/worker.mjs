@@ -824,20 +824,43 @@ async function handleApi(request, env, ctx, path, url, createAdapter) {
       return json({ error: `File is larger than the ${MAX_UPLOAD_BYTES / (1024 * 1024)} MiB upload limit` }, 413);
     }
 
+    // The UI uses this to skip files that already exist. Only the wildcard is
+    // honoured: an arbitrary ETag cannot be checked here because the Worker
+    // never reads the current object first.
+    const ifNoneMatch = request.headers.get("If-None-Match");
+    if (ifNoneMatch !== null && ifNoneMatch !== "*") {
+      return json({ error: 'Invalid If-None-Match: only "*" is supported' }, 400);
+    }
+
     const body = await request.arrayBuffer();
     if (body.byteLength > MAX_UPLOAD_BYTES) {
       return json({ error: `File is larger than the ${MAX_UPLOAD_BYTES / (1024 * 1024)} MiB upload limit` }, 413);
     }
 
     const contentType = url.searchParams.get("contentType") || request.headers.get("Content-Type") || "application/octet-stream";
-    const reply = await getAdapter().uploadObject({
-      bucket,
-      key: decodeURIComponent(key),
-      body,
-      contentType,
-    });
+    try {
+      const reply = await getAdapter().uploadObject({
+        bucket,
+        // `URLSearchParams.get` already percent-decodes once. Decoding again
+        // threw URIError on any name containing a bare `%` (e.g. "100%.mp3")
+        // and rewrote keys that happened to look like escapes.
+        key,
+        body,
+        contentType,
+        ...(ifNoneMatch ? { ifNoneMatch } : {}),
+      });
 
-    return json(reply, 200);
+      return json(reply, 200);
+    } catch (error) {
+      const status = error?.$metadata?.httpStatusCode;
+      if (status === 412 || error?.name === "PreconditionFailed") {
+        return json({ error: "A file with this key already exists." }, 409);
+      }
+      if (status === 409 || error?.name === "ConditionalRequestConflict") {
+        return json({ error: "A file with this key already exists." }, 409);
+      }
+      throw error;
+    }
   }
 
   if (path === "/api/upload" && request.method === "POST") {
@@ -1050,7 +1073,13 @@ export function createHandler({
     if (path === "/api/health") return json({ ok: true });
 
     if (path === "/api/capabilities") {
-      return json({ uploads: true, batchOperations: true, folderOperations: true });
+      // Public, pre-auth: describes the deployment's limits, never its data.
+      return json({
+        uploads: true,
+        batchOperations: true,
+        folderOperations: true,
+        maxUploadBytes: MAX_UPLOAD_BYTES,
+      });
     }
 
     if (!path.startsWith("/api/")) {

@@ -19,6 +19,10 @@ const modalRoot = document.querySelector("#modal-root");
 const searchForm = document.querySelector("#search-form");
 const searchInput = document.querySelector("#search-input");
 
+// Must match NO_EXTENSION in src/filters.mjs: the server accepts this sentinel
+// as “objects whose filename has no extension”, while "" means “any type”.
+const NO_EXTENSION = "__none__";
+
 const state = {
   taxonomy: { tags: [], correspondents: [], documentTypes: [] },
   taxonomyLoaded: false,
@@ -241,7 +245,13 @@ function extensionOptions(selected) {
     { name: "extensions" },
     el("option", { value: "" }, "Any type"),
     extensions.map((row) =>
-      el("option", { value: row.extension, selected: row.extension === selected }, row.extension ? `.${row.extension} (${row.count})` : `no extension (${row.count})`),
+      el(
+        "option",
+        // The empty value belongs to “Any type”; extensionless files need their
+        // own sentinel or the two options would be indistinguishable.
+        { value: row.extension || NO_EXTENSION, selected: (row.extension || NO_EXTENSION) === selected },
+        row.extension ? `.${row.extension} (${row.count})` : `no extension (${row.count})`,
+      ),
     ),
   );
 }
@@ -946,7 +956,6 @@ async function buildDocument(route) {
     container._afterAppend = () => {
       void mountPdfViewer(viewerHost, {
         documentId: document.id,
-        filename: document.filename,
         onDownload: () => void downloadDocument(document.id).catch(reportError),
       }).then((handle) => {
         state.viewer = handle;
@@ -970,7 +979,9 @@ async function buildDocument(route) {
       try {
         const text = await fetchText(document.id);
         if (kind === "markdown") renderMarkdown(text, body);
-        else body.replaceChildren(document.createTextNode(text || "This file is empty."));
+        // `document` here is the catalog row, so assign text rather than calling
+        // the DOM factory through it.
+        else body.textContent = text || "This file is empty.";
       } catch (error) {
         body.replaceChildren(el("p", { class: "muted" }, error.message));
       }
@@ -1272,18 +1283,32 @@ async function buildSettings() {
       progress.firstChild.style.width = "0%";
       return;
     }
-    const done = sync.objectsSeen + sync.objectsExcluded;
-    const width = sync.status === "completed" ? 100 : Math.min(100, (sync.pagesCompleted / 6) * 100);
+    // Page counts vary with bucket size and the 250-object page size, so the bar
+    // is an indicator: it fills by pages and only reaches 100% when the pass ends.
+    const width = sync.status === "completed" ? 100 : Math.min(95, sync.pagesCompleted * 4);
     progress.firstChild.style.width = `${width}%`;
     syncInfo.textContent = `${sync.status} · generation ${sync.generation} · ${sync.objectsSeen} seen, ${sync.objectsExcluded} excluded, ${sync.objectsInserted} added, ${sync.objectsUpdated} refreshed, ${sync.objectsMissing} missing · ${sync.pagesCompleted} pages${sync.error ? ` · error: ${sync.error}` : ""}`;
-    void done;
   }
   paintSync(status.sync);
 
+  const SYNC_RETRY_STATUSES = new Set([429, 502, 503]);
+  const SYNC_MAX_ATTEMPTS = 4;
+
   async function syncPage(restart = false) {
-    const result = await api("/api/bucket/sync", { method: "POST", body: restart ? { restart: true } : {} });
-    paintSync(result.sync);
-    return result;
+    for (let attempt = 1; ; attempt += 1) {
+      try {
+        const result = await api("/api/bucket/sync", { method: "POST", body: restart ? { restart: true } : {} });
+        paintSync(result.sync);
+        return result;
+      } catch (error) {
+        // A restart is never retried blindly: a second request could open another
+        // generation. Ordinary pages are safe because the cursor only advances
+        // after the page's work commits.
+        if (restart || !SYNC_RETRY_STATUSES.has(error?.status) || attempt >= SYNC_MAX_ATTEMPTS) throw error;
+        toast(`The catalog database is busy; retrying page (attempt ${attempt + 1} of ${SYNC_MAX_ATTEMPTS})…`);
+        await new Promise((resolve) => setTimeout(resolve, 1500 * attempt));
+      }
+    }
   }
 
   const syncNext = el("button", { type: "button", class: "primary" }, "Sync next page");
@@ -1307,14 +1332,17 @@ async function buildSettings() {
     let pages = 0;
     try {
       let finished = false;
-      while (!finished && pages < 40) {
+      while (!finished && pages < 120) {
         const result = await syncPage(false);
         paintSync(result.sync);
         pages += 1;
         finished = result.page.finished;
         toast(`Synced page ${pages}: ${result.page.objects} objects…`);
+        // Space page requests out: D1 limits the work it accepts in a ten-second
+        // window, and the cursor makes a pause free.
+        if (!finished) await new Promise((resolve) => setTimeout(resolve, 250));
       }
-      toast(finished ? `Catalog sync complete after ${pages} page(s).` : "Stopped after 40 pages; run again to continue.");
+      toast(finished ? `Catalog sync complete after ${pages} page(s).` : "Stopped after 120 pages; run again to continue.");
       await refreshStats();
       await render();
     } catch (error) {
@@ -1405,7 +1433,7 @@ async function buildSettings() {
       "section",
       { class: "panel" },
       el("h2", null, "Synchronisation"),
-      el("p", { class: "small muted" }, "One request reads one S3 listing page (up to 1,000 objects). The cursor is stored in D1, so the run survives a closed tab."),
+      el("p", { class: "small muted" }, "One request reads one S3 listing page (up to 250 objects). The cursor is stored in D1, so the run survives a closed tab."),
       progress,
       syncInfo,
       el("div", { class: "filter-actions" }, syncNext, syncAll, restart),

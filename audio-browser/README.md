@@ -54,8 +54,8 @@ downloaded. Playlists are plain `.m3u`; `.m3u8` is HLS and is left unsupported.
 
 ## Playlists
 
-A playlist is a UTF-8 `.m3u` text file stored beside the tracks. It must be a
-direct child of the folder you open (`albums/alpha/list.m3u` for
+A playlist is a UTF-8 `.m3u` text file stored in the folder you open. It must be
+a direct child of that folder (`albums/alpha/list.m3u` for
 `prefix=albums/alpha/`), and it is opened at `/playlist?key=...&prefix=...`.
 
 Supported syntax:
@@ -112,14 +112,15 @@ here:
 
 1. Edit the live playlist in `s3-browser`.
 2. Download it from its playlist page here (original bytes; no rewrite).
-3. Replace the file in `chord-vault/playlists/`.
+3. Replace the file in `chord-vault/playlists/`, or in the
+   `chord-vault/Tom-and-the-Back-Roads/live/<event>/` folder it came from.
 4. Review the diff and commit.
 
 Until that commit the S3 object may be overwritten by the next sync. A newly
 created playlist starts life in the bucket and only becomes authoritative once
-it is committed to `chord-vault/playlists/`. Neither app syncs automatically; a
-future offline builder/validator will consume `src/playlist-format.mjs` rather
-than duplicate this resolver.
+it is committed to the vault, in the curated folder or its live event folder.
+Neither app syncs automatically; a future offline builder/validator will
+consume `src/playlist-format.mjs` rather than duplicate this resolver.
 
 The queue counts **source path lines**, **resolved MP3 entries** and **invalid
 entries** separately. A queued entry is not checked for existence: S3 is asked

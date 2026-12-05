@@ -228,12 +228,13 @@ provisional copy:
 
 1. Edit the live playlist here.
 2. Download it from the audio-browser playlist page (original bytes, no rewrite).
-3. Replace the file in `chord-vault/playlists/`.
+3. Replace the file in `chord-vault/playlists/`, or in the
+   `chord-vault/Tom-and-the-Back-Roads/live/<event>/` folder it came from.
 4. Review the diff and commit.
 
 Until that commit the S3 copy may be overwritten by the next sync, and a newly
-created playlist only becomes authoritative once committed to
-`chord-vault/playlists/`. There is no automatic sync in either direction.
+created playlist only becomes authoritative once committed to the vault. There
+is no automatic sync in either direction.
 
 ### Local development
 

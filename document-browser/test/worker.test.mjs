@@ -265,6 +265,32 @@ test("an excluded object cannot be read or downloaded even by id", async () => {
     ).status,
     404,
   );
+
+  // Subresources and mutations must not offer a side door to the hidden row.
+  assert.equal((await call(`/api/documents/${id}/notes`)).status, 404);
+  const json = { "Content-Type": "application/json" };
+  assert.equal(
+    (await call(`/api/documents/${id}/notes`, { method: "POST", headers: json, body: JSON.stringify({ body: "leak" }) })).status,
+    404,
+  );
+  const hiddenPatch = await call(`/api/documents/${id}`, { method: "PATCH", headers: json, body: JSON.stringify({ reviewed: true }) });
+  assert.equal(hiddenPatch.status, 404, await hiddenPatch.clone().text());
+  const bulk = await call("/api/documents/bulk", { method: "PATCH", headers: json, body: JSON.stringify({ ids: [id], reviewed: true }) });
+  assert.equal(bulk.status, 200);
+  assert.equal((await bulk.json()).documents, 0);
+  assert.equal(raw.prepare("SELECT reviewed_at FROM documents WHERE id = ?").get(id).reviewed_at, null);
+
+  raw.prepare("INSERT INTO notes (document_id, body, body_norm) VALUES (?, 'secret', 'secret')").run(id);
+  const noteId = raw.prepare("SELECT id FROM notes WHERE document_id = ?").get(id).id;
+  assert.equal((await call(`/api/notes/${noteId}`, { method: "PATCH", headers: json, body: JSON.stringify({ body: "leak" }) })).status, 404);
+  assert.equal((await call(`/api/notes/${noteId}`, { method: "DELETE" })).status, 404);
+  assert.equal(raw.prepare("SELECT COUNT(*) AS n FROM notes WHERE id = ?").get(noteId).n, 1);
+
+  raw.prepare("INSERT INTO correspondents (name, name_norm) VALUES ('Hidden Bank', 'hidden bank')").run();
+  const correspondentId = raw.prepare("SELECT id FROM correspondents WHERE name = 'Hidden Bank'").get().id;
+  raw.prepare("UPDATE documents SET correspondent_id = ? WHERE id = ?").run(correspondentId, id);
+  const correspondents = await (await call("/api/correspondents")).json();
+  assert.equal(correspondents.correspondents.find((row) => row.id === correspondentId).documentCount, 0);
 });
 
 test("download URLs are presigned, short-lived and never expose the secret", async () => {

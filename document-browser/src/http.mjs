@@ -35,6 +35,16 @@ export const CONTENT_SECURITY_POLICY = [
   "frame-ancestors 'none'",
 ].join("; ");
 
+/**
+ * D1 rejects bursts that consume too many resources in a ten-second window.
+ * The sync client understands this specific failure and retries with backoff,
+ * so it must not fall through to the opaque 500 path.
+ */
+export function isDatabaseBusy(error) {
+  const message = error instanceof Error ? error.message : String(error?.message || "");
+  return /D1 DB is overloaded|Too many resources consumed/i.test(message);
+}
+
 export function json(data, status = 200, extraHeaders = {}) {
   return new Response(JSON.stringify(data), {
     status,
@@ -187,6 +197,9 @@ export function rangeNotSatisfiable(size) {
  */
 export function errorResponse(error) {
   if (error instanceof ValidationError) return json({ error: "invalid_request", message: error.message }, 400);
+  if (isDatabaseBusy(error)) {
+    return json({ error: "database_busy", message: "The catalog database is busy; retry in a moment." }, 503, { "Retry-After": "2" });
+  }
   // Uniqueness conflicts raised by the catalog carry their own status.
   if (error?.status === 409) return json({ error: "conflict", message: String(error.message).slice(0, MAX_LOG_MESSAGE) }, 409);
 

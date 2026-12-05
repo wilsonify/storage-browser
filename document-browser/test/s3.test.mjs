@@ -21,7 +21,7 @@ import {
   validateBucketName,
   validateObjectKey,
 } from "../src/s3.mjs";
-import { baseEnv } from "./helpers.mjs";
+import { BUCKET, baseEnv } from "./helpers.mjs";
 
 class FakeClient {
   constructor(...responses) {
@@ -148,24 +148,59 @@ test("headObject distinguishes a missing object from a failure", async () => {
   assert.equal(head.contentType, "application/pdf");
 });
 
-test("getObject forwards a validated range and reports 206", async () => {
-  const client = new FakeClient({
-    Body: "stream",
-    ContentRange: "bytes 0-9/100",
-    ContentLength: 10,
-    ContentType: "application/pdf",
-    ETag: '"e"',
-    LastModified: new Date("2026-01-01T00:00:00Z"),
-    $metadata: { httpStatusCode: 206 },
-  });
-  const adapter = new S3Adapter(baseEnv(), { client });
-  const object = await adapter.getObject("a/b.pdf", { range: "bytes=0-9" });
+test("ranged reads use a short-lived presigned URL and keep the Range header", async () => {
+  const calls = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url: String(url), range: init?.headers?.Range });
+    return new Response(new Uint8Array(10), {
+      status: 206,
+      headers: { "content-range": "bytes 0-9/100", "content-length": "10", "content-type": "application/pdf", etag: '"e"' },
+    });
+  };
+  try {
+    const client = new FakeClient();
+    const adapter = new S3Adapter(baseEnv(), { client });
+    const object = await adapter.getObject("a/b.pdf", { range: "bytes=0-9" });
 
-  assert.equal(client.commands[0].input.Range, "bytes=0-9");
-  assert.equal(object.status, 206);
-  assert.equal(object.contentRange, "bytes 0-9/100");
-  assert.equal(object.acceptRanges, "bytes");
-  assert.equal(object.body, "stream");
+    assert.equal(client.commands.length, 0, "the SDK is not used for ranged reads: it signs Range and Cloudflare rewrites it");
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].range, "bytes=0-9");
+    assert.match(calls[0].url, new RegExp(`^https://${BUCKET}\\.s3\\.us-east-1\\.amazonaws\\.com/a/b\\.pdf\\?`));
+    assert.match(calls[0].url, /X-Amz-Expires=60/);
+    assert.match(calls[0].url, /X-Amz-Signature=/);
+    assert.equal(object.status, 206);
+    assert.equal(object.contentRange, "bytes 0-9/100");
+    assert.equal(object.contentLength, 10);
+    assert.equal(object.acceptRanges, "bytes");
+    assert.ok(object.body instanceof ReadableStream);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("an unsatisfiable range returns a 416 result instead of throwing", async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => new Response(null, { status: 416, headers: { "content-range": "bytes */100" } });
+  try {
+    const adapter = new S3Adapter(baseEnv(), { client: new FakeClient() });
+    const object = await adapter.getObject("a.pdf", { range: "bytes=200-300" });
+    assert.equal(object.status, 416);
+    assert.equal(object.body, null);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("a rejected presigned read surfaces the S3 status", async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => new Response("<Error/>", { status: 403 });
+  try {
+    const adapter = new S3Adapter(baseEnv(), { client: new FakeClient() });
+    await assert.rejects(() => adapter.getObject("a.pdf", { range: "bytes=0-9" }), /status 403/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });
 
 test("an exhausted budget stops the adapter before it calls S3", async () => {

@@ -452,6 +452,9 @@ function documentPatch(body, actor) {
 
 export async function updateDocument(db, id, body, actor) {
   const documentId = requireId(id);
+  // Check visibility before writing: updating an excluded row and only then
+  // reporting 404 would still have mutated hidden metadata.
+  if (!(await getDocument(db, documentId, { includeMissing: true }))) return null;
   const patch = documentPatch(body, actor);
   const fields = Object.keys(patch);
 
@@ -476,9 +479,20 @@ export function normalizeBulkIds(value) {
  */
 export async function bulkUpdateDocuments(db, body, actor) {
   const ids = normalizeBulkIds(body.ids);
-  const docIds = JSON.stringify(ids);
+  // Bulk edits must respect exclusions too; silently narrow the set to visible
+  // rows so a hand-built request cannot mutate or tag a hidden document.
+  const rules = await loadExclusionRules(db);
+  const exclusions = exclusionPredicate(rules, "object_key_norm");
+  const { results: visibleRows } = await db
+    .prepare(
+      `SELECT id FROM documents WHERE id IN (SELECT value FROM json_each(?)) ${exclusions.sql ? `AND ${exclusions.sql}` : ""}`,
+    )
+    .bind(JSON.stringify(ids), ...exclusions.params)
+    .all();
+  const visibleIds = (visibleRows || []).map((row) => row.id);
+  const docIds = JSON.stringify(visibleIds);
   const statements = [];
-  const summary = { documents: ids.length };
+  const summary = { documents: visibleIds.length };
 
   if (body.addTagIds !== undefined) {
     const addIds = [...new Set((body.addTagIds || []).map((value) => requireId(value, "addTagIds")))];
@@ -545,12 +559,13 @@ export async function bulkUpdateDocuments(db, body, actor) {
 }
 
 export async function listCorrespondents(db) {
-  const { results } = await db
-    .prepare(
-      `SELECT c.id, c.name, (SELECT COUNT(*) FROM documents d WHERE d.correspondent_id = c.id AND d.status = 'catalogued') AS document_count
-       FROM correspondents c ORDER BY c.name_norm`,
-    )
-    .all();
+  const rules = await loadExclusionRules(db);
+  const exclusions = exclusionPredicate(rules, "d.object_key_norm");
+  const statement = db.prepare(
+    `SELECT c.id, c.name, (SELECT COUNT(*) FROM documents d WHERE d.correspondent_id = c.id AND d.status = 'catalogued' ${exclusions.sql ? `AND ${exclusions.sql}` : ""}) AS document_count
+     FROM correspondents c ORDER BY c.name_norm`,
+  );
+  const { results } = await (exclusions.params.length ? statement.bind(...exclusions.params) : statement).all();
   return (results || []).map((row) => ({ id: row.id, name: row.name, documentCount: row.document_count }));
 }
 
@@ -587,12 +602,13 @@ export async function deleteCorrespondent(db, id) {
 }
 
 export async function listDocumentTypes(db) {
-  const { results } = await db
-    .prepare(
-      `SELECT t.id, t.name, (SELECT COUNT(*) FROM documents d WHERE d.document_type_id = t.id AND d.status = 'catalogued') AS document_count
-       FROM document_types t ORDER BY t.name_norm`,
-    )
-    .all();
+  const rules = await loadExclusionRules(db);
+  const exclusions = exclusionPredicate(rules, "d.object_key_norm");
+  const statement = db.prepare(
+    `SELECT t.id, t.name, (SELECT COUNT(*) FROM documents d WHERE d.document_type_id = t.id AND d.status = 'catalogued' ${exclusions.sql ? `AND ${exclusions.sql}` : ""}) AS document_count
+     FROM document_types t ORDER BY t.name_norm`,
+  );
+  const { results } = await (exclusions.params.length ? statement.bind(...exclusions.params) : statement).all();
   return (results || []).map((row) => ({ id: row.id, name: row.name, documentCount: row.document_count }));
 }
 
@@ -656,9 +672,19 @@ export async function createNote(db, documentId, body, actor) {
   return { id: result.meta?.last_row_id ?? null, body: text, createdBy: actor || null };
 }
 
+async function noteIsVisible(db, noteId) {
+  const row = await db
+    .prepare("SELECT d.object_key FROM notes n JOIN documents d ON d.id = n.document_id WHERE n.id = ?")
+    .bind(noteId)
+    .first();
+  if (!row) return false;
+  return !isExcludedKey(await loadExclusionRules(db), row.object_key);
+}
+
 export async function updateNote(db, noteId, body) {
   const id = requireId(noteId);
   const text = requireString(body.body, "body", { max: 8000 });
+  if (!(await noteIsVisible(db, id))) return null;
   await db
     .prepare("UPDATE notes SET body = ?, body_norm = ?, updated_at = datetime('now') WHERE id = ?")
     .bind(text, normalizeText(text), id)
@@ -668,6 +694,7 @@ export async function updateNote(db, noteId, body) {
 
 export async function deleteNote(db, noteId) {
   const id = requireId(noteId);
+  if (!(await noteIsVisible(db, id))) return false;
   await db.prepare("DELETE FROM notes WHERE id = ?").bind(id).run();
   return true;
 }

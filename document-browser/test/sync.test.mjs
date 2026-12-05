@@ -139,6 +139,13 @@ test("failSync redacts signed query strings into a bounded reason", async () => 
   assert.doesNotMatch(stored.error, /deadbeef/);
 });
 
+test("each sync call asks S3 for the D1-safe page size", async () => {
+  const { db } = createTestDatabase();
+  const s3 = createMemoryS3({ objects: OBJECTS, pageSize: 1000 });
+  await advanceSync({ db, s3 });
+  assert.equal(s3.calls[0].maxKeys, 250, "one 250-object upsert batch per invocation keeps D1 under its burst limit");
+});
+
 test("syncView exposes state without keys or credentials", async () => {
   const { db } = createTestDatabase();
   await runToCompletion({ db, s3: createMemoryS3({ objects: OBJECTS, pageSize: 1000 }) });

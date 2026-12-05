@@ -68,7 +68,7 @@ test("notes can be created, listed, edited and deleted through the API", async (
   assert.equal((await call(`/api/documents/${id}/notes`)).status, 200);
 
   const missing = await call("/api/documents/999999/notes", { method: "POST", body: { body: "x" } });
-  assert.equal(missing.status, 400);
+  assert.equal(missing.status, 404);
 });
 
 test("correspondents and document types are CRUD resources", async () => {

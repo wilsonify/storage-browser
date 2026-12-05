@@ -27,9 +27,10 @@ app's root.
 - **Need to run without Cloudflare** (local Node, Windows executable, Tauri
   desktop, Docker or Helm) → S3 Browser only. Photo and Audio Browser are hosted
   Workers.
-- **Need range requests or uploads in hosted mode** → neither is offered by the
-  hosted S3 Browser UI. Use the local/desktop S3 Browser for uploads; media apps
-  stream media directly from S3 with range support.
+- **Need range requests** → not offered by the hosted S3 Browser UI; media apps
+  stream media directly from S3 with range support. Uploads **are** available in
+  hosted mode (single `PUT`, 50 MiB per file, folder structure preserved); use the
+  local/desktop S3 Browser for very large or resumable transfers.
 
 ## Start by role
 

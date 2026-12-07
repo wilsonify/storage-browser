@@ -65,6 +65,9 @@ const state = {
   lastListing: null,
   restoreScroll: null,
   bulkPending: false,
+  inboxCount: null,
+  inboxReview: null,
+  reviewActions: null,
 };
 
 let routeTimer = null;
@@ -355,6 +358,22 @@ function setActive(section) {
 function rememberListingOrigin() {
   const hash = window.location.hash || "#/documents";
   if (/^#\/(documents|inbox|folders)(\/|\?|$)/.test(hash)) state.lastListing = { hash, scrollY: window.scrollY };
+}
+
+/**
+ * Remembers the loaded inbox page as a review queue. The ids and the originating
+ * URL are a snapshot: each document is fetched fresh when it is displayed, and
+ * the inbox is reloaded from its first page when the queue ends.
+ */
+function rememberInboxReview(id) {
+  if (!/^#\/inbox(\/|\?|$)/.test(window.location.hash || "")) return;
+  const ids = [...state.rows.keys()];
+  if (!ids.includes(Number(id))) return;
+  state.inboxReview = {
+    ids,
+    total: Number.isFinite(state.inboxCount) ? state.inboxCount : ids.length,
+    originHash: window.location.hash || "#/inbox",
+  };
 }
 
 /* ------------------------------------------------------------- taxonomy ----- */
@@ -703,7 +722,17 @@ function documentRow(document, { selectable = true } = {}) {
         el(
           "div",
           { style: "min-width:0" },
-          el("a", { href: `#/doc/${document.id}`, onclick: rememberListingOrigin }, document.filename),
+          el(
+            "a",
+            {
+              href: `#/doc/${document.id}`,
+              onclick: () => {
+                rememberListingOrigin();
+                rememberInboxReview(document.id);
+              },
+            },
+            document.filename,
+          ),
           el(
             "span",
             { class: "doc-sub" },
@@ -883,7 +912,7 @@ function emptyListingState(route, { inbox, filters }) {
       "div",
       { class: "empty" },
       el("h2", null, "Inbox zero"),
-      el("p", null, "Every catalogued document has been reviewed and given a tag, correspondent or document type."),
+      el("p", null, "Every catalogued document has been reviewed."),
       el("div", { class: "empty-actions" }, el("a", { class: "button", href: "#/documents" }, "Browse all documents")),
     );
   }
@@ -893,6 +922,29 @@ function emptyListingState(route, { inbox, filters }) {
     el("h2", null, "The catalog is empty"),
     el("p", null, "Open Settings and run a sync to read the bucket into the catalog."),
     el("div", { class: "empty-actions" }, el("a", { class: "button primary", href: "#/settings" }, "Open Settings")),
+  );
+}
+
+function inboxProgress(total, unreviewed) {
+  if (!total) return null;
+  const reviewed = Math.max(0, total - unreviewed);
+  const percent = Math.min(100, Math.max(0, (reviewed / total) * 100));
+  return el(
+    "div",
+    { class: "inbox-progress" },
+    el(
+      "div",
+      {
+        class: "progress",
+        role: "progressbar",
+        "aria-valuemin": "0",
+        "aria-valuemax": String(total),
+        "aria-valuenow": String(reviewed),
+        "aria-label": `Catalogue review progress: ${reviewed} of ${total} documents reviewed`,
+      },
+      el("div", { style: `width:${percent}%` }),
+    ),
+    el("p", { class: "small muted" }, `Catalogue-wide: ${reviewed} of ${total} reviewed · ${unreviewed} to go`),
   );
 }
 
@@ -911,17 +963,21 @@ async function buildListing(route, { inbox = false } = {}) {
   state.rows = new Map(data.documents.map((document) => [document.id, document]));
   state.selection = new Set();
   state.nextCursor = data.nextCursor;
+  state.inboxCount = inbox ? Number(data.inboxCount ?? data.total) : null;
 
   const heading = inbox ? "Inbox" : "All documents";
   const q = route.query.get("q") || "";
   const sort = data.sort || params.get("sort") || "path";
   const direction = data.direction || (sort === "name" || sort === "path" ? "asc" : "desc");
   const filters = describeActiveFilters(route.query, state.taxonomy);
+  const total = Number(state.stats?.documents?.total ?? 0);
+  const unreviewed = inbox ? Number(data.inboxCount ?? data.total) : null;
+  const startDocument = inbox ? data.documents[0] : null;
 
   const container = el("div");
   container._meta = {
     title: heading,
-    announcement: `${heading}${q ? `, search “${q}”` : ""}. ${plural(data.total, "match", "matches")}.`,
+    announcement: `${heading}${q ? `, search “${q}”` : ""}. ${plural(data.total, "match", "matches")}.${inbox ? ` ${plural(unreviewed, "document")} unreviewed in the catalogue.` : ""}`,
   };
 
   container.append(
@@ -936,11 +992,30 @@ async function buildListing(route, { inbox = false } = {}) {
           "p",
           null,
           inbox
-            ? "Documents that are unreviewed, or still missing a tag, correspondent or document type."
+            ? "Documents you have not reviewed yet. Marking one reviewed removes it from the inbox. Tags, correspondent, type, date and notes are optional and can be added later."
             : "The catalog mirrors the bucket. Nothing here renames or moves an original object.",
         ),
+        inbox ? inboxProgress(total, unreviewed) : null,
       ),
-      el("span", { class: "badge accent" }, inbox ? `${data.inboxCount ?? data.total} to process` : plural(data.total, "match", "matches")),
+      el(
+        "div",
+        { class: "page-actions" },
+        el("span", { class: "badge accent" }, inbox ? `${unreviewed} unreviewed` : plural(data.total, "match", "matches")),
+        inbox && startDocument
+          ? el(
+              "a",
+              {
+                class: "button primary",
+                href: `#/doc/${startDocument.id}`,
+                onclick: () => {
+                  rememberListingOrigin();
+                  rememberInboxReview(startDocument.id);
+                },
+              },
+              "Start reviewing",
+            )
+          : null,
+      ),
     ),
     filterPanel(route, {
       reminder: "Search covers filenames, object paths, tags, correspondents, types and notes. Document contents are not indexed.",
@@ -1127,16 +1202,19 @@ function selectWithNew(name, label, options, value, onChange, onNew) {
 }
 
 async function buildDocument(route) {
-  setActive("documents");
   const id = route.segments[1];
   const [{ document: doc }, taxonomy] = await Promise.all([api(`/api/documents/${encodeURIComponent(id)}`), ensureTaxonomy()]);
+
+  const review = state.inboxReview && state.inboxReview.ids.includes(doc.id) ? state.inboxReview : null;
+  const reviewPosition = review ? review.ids.indexOf(doc.id) + 1 : 0;
+  setActive(review ? "inbox" : "documents");
 
   const kind = kindOf(doc.extension, doc.mimeType);
   const viewerHost = el("div", { class: "viewer" });
   const container = el("div");
   container._meta = {
     title: doc.filename,
-    announcement: `${doc.filename}. ${kindLabel(kind)} document, ${formatBytes(doc.size)}.`,
+    announcement: `${doc.filename}. ${kindLabel(kind)} document, ${formatBytes(doc.size)}.${review ? ` Inbox review, document ${reviewPosition} of ${review.ids.length}.` : ""}`,
   };
 
   const saveStatus = el("p", { class: "save-status", role: "status", "aria-live": "polite" });
@@ -1147,10 +1225,18 @@ async function buildDocument(route) {
   }
   async function save(patch, onFailure) {
     const token = ++saveToken;
+    const wasReviewed = !!doc.reviewedAt;
     paintSave("saving", "Saving…");
     try {
       const { document: updated } = await api(`/api/documents/${doc.id}`, { method: "PATCH", body: patch });
       Object.assign(doc, updated);
+      // A manual Reviewed toggle changes the catalogue's unreviewed count too.
+      if (patch.reviewed !== undefined && wasReviewed !== !!doc.reviewedAt && reviewState) {
+        reviewState.total = Math.max(0, reviewState.total + (doc.reviewedAt ? -1 : 1));
+        // The queue snapshot outlives this page; keep its total current so the
+        // next document's review bar does not show a stale count.
+        if (state.inboxReview) state.inboxReview.total = reviewState.total;
+      }
       if (token === saveToken) paintSave("saved", "Saved");
       toast("Saved.");
       void refreshStats();
@@ -1161,6 +1247,143 @@ async function buildDocument(route) {
       onFailure?.(error);
       return false;
     }
+  }
+
+  const reviewState = review
+    ? {
+        ids: review.ids,
+        total: review.total,
+        originHash: review.originHash || state.lastListing?.hash || "#/inbox",
+      }
+    : null;
+  let markButton = null;
+  let previousButton = null;
+  let nextButton = null;
+  let reviewStatusBadge = null;
+  let reviewRemaining = null;
+  let reviewBusy = false;
+
+  function reviewIndex() {
+    return reviewState ? reviewState.ids.indexOf(doc.id) : -1;
+  }
+  function reviewIsLast() {
+    const index = reviewIndex();
+    return Boolean(reviewState && index === reviewState.ids.length - 1);
+  }
+  function syncReviewControls() {
+    if (!reviewState) return;
+    if (reviewStatusBadge) reviewStatusBadge.textContent = doc.reviewedAt ? "Reviewed" : "Unreviewed";
+    if (reviewRemaining) reviewRemaining.textContent = `${plural(reviewState.total, "document")} unreviewed in the catalogue`;
+    if (markButton) {
+      const last = reviewIsLast();
+      markButton.textContent = doc.reviewedAt
+        ? last
+          ? "Finish page"
+          : "Next document"
+        : last
+          ? "Mark reviewed & finish"
+          : "Mark reviewed & next";
+    }
+  }
+  function leaveReview(step) {
+    if (!reviewState || reviewBusy) return;
+    // A save may finish after the user has already navigated elsewhere; never
+    // let that late result pull them onto a different document.
+    if (parseHash().segments[0] !== "doc" || parseHash().segments[1] !== String(doc.id)) return;
+    const index = reviewIndex();
+    const nextId = reviewState.ids[index + step];
+    if (nextId) {
+      navigate(`/doc/${nextId}`);
+      return;
+    }
+    if (step > 0) {
+      toast(reviewState.total > 0 ? "End of this inbox page. Loading the next batch." : "Inbox zero. Nice work.");
+      // The inbox reloads from its first page, so reviewed rows cannot shift a
+      // cursor and no offset paging is involved.
+      window.location.hash = reviewState.originHash || "#/inbox";
+    }
+  }
+  async function markReviewedAndAdvance() {
+    if (!reviewState || markButton?.disabled) return;
+    // The document was re-read when this page opened, so an item reviewed in
+    // another tab is already handled: advance without issuing another write.
+    if (doc.reviewedAt) {
+      leaveReview(1);
+      return;
+    }
+    reviewBusy = true;
+    if (previousButton) previousButton.disabled = true;
+    if (nextButton) nextButton.disabled = true;
+    setPending(markButton, "Saving…", true);
+    const saved = await save({ reviewed: true });
+    if (!saved) {
+      reviewBusy = false;
+      if (previousButton?.isConnected) previousButton.disabled = reviewIndex() === 0;
+      if (nextButton?.isConnected) nextButton.disabled = false;
+      if (markButton?.isConnected) setPending(markButton, "Mark reviewed & next", false);
+      return;
+    }
+    reviewBusy = false;
+    syncReviewControls();
+    leaveReview(1);
+  }
+
+  function reviewAction(button, key) {
+    return el("span", { class: "review-action" }, button, el("kbd", { class: "review-key", "aria-hidden": "true" }, key));
+  }
+
+  function reviewBar() {
+    const index = reviewIndex();
+    if (!reviewState || index < 0) return null;
+    const last = reviewIsLast();
+    previousButton = el(
+      "button",
+      { type: "button", class: "button small", disabled: index === 0, onclick: () => leaveReview(-1) },
+      "Previous",
+    );
+    nextButton = el(
+      "button",
+      { type: "button", class: "button small", onclick: () => leaveReview(1) },
+      last ? "Finish page" : "Next",
+    );
+    markButton = el(
+      "button",
+      { type: "button", class: "primary", onclick: () => void markReviewedAndAdvance() },
+      doc.reviewedAt ? (last ? "Finish page" : "Next document") : last ? "Mark reviewed & finish" : "Mark reviewed & next",
+    );
+    reviewStatusBadge = el("span", { class: "badge" }, doc.reviewedAt ? "Reviewed" : "Unreviewed");
+    reviewRemaining = el("span", null, `${plural(reviewState.total, "document")} unreviewed in the catalogue`);
+    return el(
+      "section",
+      { class: "review-bar", "aria-label": "Inbox review" },
+      el(
+        "div",
+        { class: "review-copy" },
+        el(
+          "div",
+          { class: "review-title" },
+          el("span", { class: "badge accent" }, "Inbox review"),
+          el("strong", { class: "review-filename", title: doc.filename }, doc.filename),
+        ),
+        el(
+          "p",
+          { class: "review-meta small muted" },
+          el("span", null, `Document ${index + 1} of ${reviewState.ids.length} on this page`),
+          el("span", { "aria-hidden": "true" }, " · "),
+          reviewStatusBadge,
+          el("span", { "aria-hidden": "true" }, " · "),
+          reviewRemaining,
+        ),
+      ),
+      el(
+        "div",
+        { class: "review-actions" },
+        reviewAction(previousButton, "K"),
+        reviewAction(nextButton, "J"),
+        reviewAction(markButton, "R"),
+      ),
+      el("p", { class: "review-help small muted" }, "Shortcuts work when you are not typing."),
+    );
   }
 
   const tagsHost = el("div", { class: "tag-editor" });
@@ -1338,6 +1561,8 @@ async function buildDocument(route) {
       const value = event.target.checked;
       void save({ reviewed: value }, () => {
         event.target.checked = !!doc.reviewedAt;
+      }).then((saved) => {
+        if (saved) syncReviewControls();
       });
     },
   });
@@ -1442,13 +1667,23 @@ async function buildDocument(route) {
 
   const viewerPanel = el("div", null, viewerHost);
   const origin = state.lastListing;
-  const back = el("a", { class: "button small back-link", href: origin?.hash || "#/documents" }, origin ? "← Back to results" : "← All documents");
+  const back = el(
+    "a",
+    { class: "button small back-link", href: origin?.hash || (reviewState ? "#/inbox" : "#/documents") },
+    reviewState ? "← Back to inbox" : origin ? "← Back to results" : "← All documents",
+  );
   back.addEventListener("click", (event) => {
     if (!origin) return;
     event.preventDefault();
     state.restoreScroll = { hash: origin.hash, y: origin.scrollY };
     if (window.location.hash === origin.hash) {
       void render();
+      return;
+    }
+    if (reviewState) {
+      // Reviewing moves doc-to-doc; return to the originating inbox URL rather
+      // than stepping back through every reviewed document.
+      window.location.hash = origin.hash;
       return;
     }
     history.back();
@@ -1461,6 +1696,15 @@ async function buildDocument(route) {
       }
     }, 300);
   });
+
+  const bar = reviewState ? reviewBar() : null;
+  if (reviewState) {
+    state.reviewActions = {
+      markReviewed: () => void markReviewedAndAdvance(),
+      next: () => leaveReview(1),
+      previous: () => leaveReview(-1),
+    };
+  }
 
   container.append(
     el(
@@ -1485,8 +1729,9 @@ async function buildDocument(route) {
         ),
       ),
     ),
-    el("div", { class: "doc-layout" }, viewerPanel, meta),
   );
+  if (bar) container.append(bar);
+  container.append(el("div", { class: "doc-layout" }, viewerPanel, meta));
 
   if (kind === "pdf") {
     container._afterAppend = () => {
@@ -2128,17 +2373,27 @@ function updateBulkBar() {
 async function runBulk(patch) {
   if (state.bulkPending || !state.selection.size) return;
   const selectedCount = state.selection.size;
+  const wasInbox = parseHash().segments[0] === "inbox";
   state.bulkPending = true;
   setBulkBusy(true);
   const countLabel = bulkBar.querySelector(".count");
   if (countLabel) countLabel.textContent = `Updating ${plural(selectedCount, "document")}…`;
   try {
     const summary = await api("/api/documents/bulk", { method: "PATCH", body: { ids: [...state.selection], ...patch } });
-    const count = Number(summary?.documents ?? state.selection.size);
+    // The server reports how many visible documents it actually updated; never
+    // claim more than that. The selection is cleared only after a success, so a
+    // failed request leaves both the selection and the rows in place.
+    const count = Number(summary?.documents ?? 0);
     state.selection.clear();
-    toast(`${plural(count, "document")} updated.`);
     await refreshStats();
     await render();
+    if (patch.reviewed === true && wasInbox) {
+      const left = Number.isFinite(state.inboxCount) ? state.inboxCount : null;
+      if (left === 0) toast(`Inbox zero. ${plural(count, "document")} reviewed.`);
+      else toast(`${plural(count, "document")} marked reviewed${left === null ? "" : ` · ${plural(left, "document")} to go`}.`);
+    } else {
+      toast(`${plural(count, "document")} updated.`);
+    }
   } catch (error) {
     reportError(error);
   } finally {
@@ -2201,10 +2456,13 @@ function errorPane(error) {
   const status = Number(error?.status);
   const route = parseHash();
   const docRoute = route.segments[0] === "doc";
+  const inboxReview = docRoute && state.inboxReview ? state.inboxReview : null;
   let title = "This view could not load";
   let message = error?.message || "Something went wrong.";
   let retry = true;
-  let back = docRoute ? { href: "#/documents", label: "All documents" } : null;
+  let back = docRoute
+    ? { href: inboxReview?.originHash || "#/documents", label: inboxReview ? "Back to inbox" : "All documents" }
+    : null;
 
   if (status === 404) {
     title = docRoute ? "Document not found" : "Page not found";
@@ -2285,6 +2543,7 @@ async function buildView(route) {
 async function render() {
   const token = ++state.renderToken;
   state.selection = new Set();
+  state.reviewActions = null;
   updateBulkBar();
   if (state.viewer) {
     try {
@@ -2296,7 +2555,11 @@ async function render() {
   }
 
   const route = parseHash();
-  if (route.segments[0] !== "doc") state.lastListing = null;
+  if (route.segments[0] !== "doc") {
+    state.lastListing = null;
+    state.inboxReview = null;
+    state.inboxCount = null;
+  }
   searchInput.value = route.query.get("q") || "";
   updateSearchClear();
 
@@ -2390,6 +2653,29 @@ document.addEventListener("keydown", (event) => {
       event.preventDefault();
       clearSearch();
     }
+  }
+});
+
+// Inbox review shortcuts. The buttons in the review bar are the accessible
+// path; these only fire when focus is not in a field or dialog, no modifier is
+// held, and the PDF viewer has not already handled the key.
+document.addEventListener("keydown", (event) => {
+  if (!state.reviewActions) return;
+  if (parseHash().segments[0] !== "doc") return;
+  if (event.defaultPrevented || event.repeat || event.ctrlKey || event.metaKey || event.altKey) return;
+  if (document.querySelector("[role=dialog]")) return;
+  const target = event.target;
+  if (target instanceof HTMLElement && target.closest("input, textarea, select, [contenteditable=true]")) return;
+  const key = event.key.toLowerCase();
+  if (key === "r") {
+    event.preventDefault();
+    state.reviewActions.markReviewed();
+  } else if (key === "j") {
+    event.preventDefault();
+    state.reviewActions.next();
+  } else if (key === "k") {
+    event.preventDefault();
+    state.reviewActions.previous();
   }
 });
 

@@ -27,7 +27,8 @@ Deeper documents:
 ## What it does
 
 - **Browse** the whole catalogue, a folder tree derived from object keys, the
-  inbox, tags, correspondents, document types and saved searches.
+  inbox of unreviewed documents, tags, correspondents, document types and saved
+  searches.
 - **Filter** by filename/path/notes text, extension, MIME type, size, S3
   modification date, document date, tag (including descendants), correspondent,
   type, inbox state and catalogued/missing status. The filter panel collapses on
@@ -42,7 +43,11 @@ Deeper documents:
   loaded page rows, and the UI stops exactly at the server's 100-document bulk
   limit rather than failing after the request.
 - **Annotate** with correspondents, document types, document date, reviewed state
-  and free-text notes. The user who made each metadata edit is recorded.
+  and free-text notes. The user who made each metadata edit is recorded. Marking
+  a document reviewed removes it from the inbox; tags, correspondents, types,
+  dates and notes are optional classification that can be added later. The inbox
+  is the catalogued, non-excluded set with no review timestamp, so it is a review
+  queue rather than a metadata-completeness report.
 - **View** PDFs (thumbnails, zoom, rotate, page navigation, in-PDF search,
   highlight), images and text/Markdown inline. Everything else is an explicit
   download.
@@ -56,6 +61,7 @@ Deeper documents:
 | Keys | Where | Action |
 | --- | --- | --- |
 | `Ctrl K` / `⌘ K` | Anywhere | Focus the catalog search |
+| `R` / `J` / `K` | Inbox review | Mark reviewed & next / next / previous |
 | `Escape` | Search box, or a listing with an active search | Clear the search; on a listing it removes only the search term |
 | `Tab` / `Shift Tab` | Open modal | Stay inside the dialog; `Escape` closes it and restores focus |
 | `←` `→`, `PageUp` `PageDown` | PDF viewer | Previous or next page |
@@ -135,7 +141,7 @@ until `page.finished` is true.
 ## Tests and checks
 
 ```bash
-npm test                 # 147 tests on PGlite through the real pg client (no network)
+npm test                 # 148 tests on PGlite through the real pg client (no network)
 npm run test:coverage    # the same suite with an 80/80/80 gate
 npm run check:syntax     # parses every .mjs file, including public/ modules
 npm run check:deploy     # wrangler deploy --dry-run, dev-code leak and D1-free checks
@@ -278,7 +284,7 @@ document-browser/
 ├── scripts/                     migrate, export/import/verify-transfer, e2e,
 │                                e2e-hyperdrive, dev, dev-db, capacity-spike,
 │                                check-syntax, coverage, check-deploy, mock-s3
-└── test/                        147 tests: auth, http, presign, s3, filters,
+└── test/                        148 tests: auth, http, presign, s3, filters,
                                  exclusions, catalog, sync, worker, routes, UI helpers,
                                  transfer drills; pg.integration and the Hyperdrive
                                  harness are separate gates

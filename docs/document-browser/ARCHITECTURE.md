@@ -166,6 +166,14 @@ NULL ordering is explicit in both the ORDER BY and the cursor clause, so rows wi
 a NULL date or size cannot be skipped or repeated at a page boundary. `hasMore`
 comes from the 51st row, never from the total.
 
+`/api/inbox` is the same listing with `reviewed_at IS NULL` and the same
+catalogued/non-excluded guards. Review completion is independent of metadata: a
+reviewed document leaves the inbox even when it has no correspondent, document
+type or tags. `inboxCount` uses the identical predicate, so the badge, the
+catalogue-wide progress line (catalogued total minus unreviewed) and the listing
+cannot disagree. The document page's review queue is a client-side snapshot of
+the loaded inbox page; each document is re-read by id before it is displayed.
+
 `catalogStats` is a boot-only route: two statements (catalogue totals/histogram,
 then sync state). `listFolders` derives the tree from `object_key` prefixes and
 excludes hidden prefixes. Taxonomy lists are three grouped queries (tags with

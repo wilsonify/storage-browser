@@ -308,9 +308,11 @@ export function buildWhere(filters, { tagIds = null } = {}) {
   }
 
   if (filters.inbox) {
-    clauses.push(
-      "(d.reviewed_at IS NULL OR d.correspondent_id IS NULL OR d.document_type_id IS NULL OR NOT EXISTS (SELECT 1 FROM document_tags dt WHERE dt.document_id = d.id))",
-    );
+    // The inbox is a review queue, not a metadata-completeness report: a
+    // document leaves it when it is marked reviewed, even if it has no
+    // correspondent, type or tags yet. Keep this predicate identical to
+    // inboxCount in catalog.mjs.
+    clauses.push("d.reviewed_at IS NULL");
   }
 
   const effectiveTagIds = tagIds ?? filters.tagIds;

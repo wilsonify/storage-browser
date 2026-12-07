@@ -130,13 +130,30 @@ test("extension, size, date, state and taxonomies all filter", async () => {
   assert.deepEqual(ids(await listDocuments(db, parseFilters({ folder: "School", includeSubfolders: "true" }))), [seeded.lecture, seeded.notes]);
 });
 
-test("inbox is unreviewed or unclassified, and missing rows are opt-in", async () => {
+test("inbox is unreviewed documents, independent of classification", async () => {
   const { db, ids: seeded } = await seed();
-  // `notes` is reviewed but has no correspondent, type or tags, so it is still
-  // inbox material under the plan's definition.
+  // `notes` (partial metadata) and `taxReturn` (complete metadata) are both
+  // reviewed, so both are out; review is the only inbox criterion.
   const inbox = await listDocuments(db, parseFilters({ inbox: "true" }));
-  assert.deepEqual(ids(inbox), [seeded.lecture, seeded.notes, seeded.mortgage]);
-  assert.equal(await inboxCount(db), 3);
+  assert.deepEqual(ids(inbox), [seeded.lecture, seeded.mortgage]);
+  assert.equal(inbox.total, 2);
+  assert.equal(inbox.documents.some((document) => document.id === seeded.notes), false);
+  assert.equal(inbox.documents.some((document) => document.id === seeded.taxReturn), false);
+  // The count and the listing share eligibility, including the exclusions and
+  // catalogued-state guards, so they cannot disagree. The excluded keys/ and
+  // .git rows are unreviewed but must not appear.
+  assert.equal(await inboxCount(db), inbox.total);
+
+  // An unreviewed document with complete metadata (lecture has a correspondent,
+  // type and tag) stays in the inbox until it is reviewed.
+  assert.ok(inbox.documents.find((document) => document.id === seeded.lecture)?.correspondentName);
+
+  // Reviewing a document with no correspondent, type or tags removes it too.
+  await updateDocument(db, seeded.mortgage, { reviewed: true }, "me@example.com");
+  const after = await listDocuments(db, parseFilters({ inbox: "true" }));
+  assert.deepEqual(ids(after), [seeded.lecture]);
+  assert.equal(after.total, 1);
+  assert.equal(await inboxCount(db), after.total);
 
   const missing = await listDocuments(db, parseFilters({ status: "missing" }));
   assert.deepEqual(ids(missing), [seeded.missing]);

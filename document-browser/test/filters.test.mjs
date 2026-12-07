@@ -98,6 +98,18 @@ test("the WHERE clause always hides excluded rows and stays parameter-safe", () 
   assert.equal(where.params[0], "catalogued");
 });
 
+test("the inbox is only unreviewed documents, independent of metadata", () => {
+  const where = buildWhere(parseFilters({ inbox: "true" }));
+  assert.equal(where.sql, "NOT d.is_excluded AND d.status = ? AND d.reviewed_at IS NULL");
+  assert.deepEqual(where.params, ["catalogued"]);
+  assert.doesNotMatch(where.sql, /correspondent_id|document_type_id|document_tags/);
+
+  // Other filters still narrow the inbox; inbox is not a replacement filter.
+  const tagged = buildWhere(parseFilters({ inbox: "true", tagIds: "4" }));
+  assert.match(tagged.sql, /d\.reviewed_at IS NULL/);
+  assert.match(tagged.sql, /EXISTS \(SELECT 1 FROM document_tags dt2/);
+});
+
 test("status 'all' removes the status predicate", () => {
   const where = buildWhere(parseFilters({ status: "all" }));
   assert.doesNotMatch(where.sql, /d\.status = \?/);

@@ -317,7 +317,7 @@ try {
   );
 
   const inbox = await api("/api/inbox");
-  check("inbox keeps only unclassified documents", inbox.body.inboxCount === 3, `count ${inbox.body.inboxCount}`);
+  check("inbox keeps only unreviewed documents", inbox.body.inboxCount === 3, `count ${inbox.body.inboxCount}`);
 
   const saved = await api("/api/saved-searches", {
     method: "POST",

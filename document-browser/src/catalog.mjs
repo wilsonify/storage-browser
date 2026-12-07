@@ -867,11 +867,11 @@ export async function catalogStats(db, { sizeBytes = null } = {}) {
 }
 
 export async function inboxCount(db) {
+  // Keep this predicate identical to the inbox filter in filters.mjs: the
+  // badge, the progress line and the listing must agree.
   const row = await db.one(
     `SELECT COUNT(*)::int AS total FROM documents d
-      WHERE d.status = 'catalogued' AND NOT d.is_excluded
-        AND (d.reviewed_at IS NULL OR d.correspondent_id IS NULL OR d.document_type_id IS NULL
-             OR NOT EXISTS (SELECT 1 FROM document_tags dt WHERE dt.document_id = d.id))`,
+      WHERE d.status = 'catalogued' AND NOT d.is_excluded AND d.reviewed_at IS NULL`,
   );
   return row?.total ?? 0;
 }

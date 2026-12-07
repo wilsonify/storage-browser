@@ -1,6 +1,6 @@
 // Sync state machine: one page per invocation, exclusion, generation and the
 // missing-object pass. The S3 side is an in-memory lister, so these run offline
-// but exercise the same SQL the Worker will run against D1.
+// but exercise the same SQL the Worker runs against PostgreSQL.
 
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -26,7 +26,7 @@ async function runToCompletion({ db, s3, limit = 20 }) {
 }
 
 test("a full pass visits every page, skips excluded keys and completes", async () => {
-  const { db, raw } = createTestDatabase();
+  const { db, raw } = await createTestDatabase();
   const s3 = createMemoryS3({ objects: OBJECTS, pageSize: 2 });
   const { last, pages } = await runToCompletion({ db, s3 });
 
@@ -40,10 +40,10 @@ test("a full pass visits every page, skips excluded keys and completes", async (
   assert.equal(last.sync.pagesCompleted, 3);
   assert.equal(last.page.hasMore, false);
 
-  const keys = raw.prepare("SELECT object_key FROM documents ORDER BY object_key").all().map((row) => row.object_key);
+  const keys = (await raw.query("SELECT object_key FROM documents ORDER BY object_key")).rows.map((row) => row.object_key);
   assert.deepEqual(keys, ["School/2017/notes.txt", "Taxes/2025/return.docx", "paperless/a.pdf"]);
 
-  const pdf = raw.prepare("SELECT * FROM documents WHERE object_key = 'paperless/a.pdf'").get();
+  const pdf = (await raw.query("SELECT * FROM documents WHERE object_key = 'paperless/a.pdf'")).rows[0];
   assert.equal(pdf.mime_type, "application/pdf");
   assert.equal(pdf.extension, "pdf");
   assert.equal(pdf.folder, "paperless/");
@@ -53,7 +53,7 @@ test("a full pass visits every page, skips excluded keys and completes", async (
 });
 
 test("a second pass writes rows again but inserts nothing", async () => {
-  const { db } = createTestDatabase();
+  const { db } = await createTestDatabase();
   const s3 = createMemoryS3({ objects: OBJECTS, pageSize: 1000 });
   const first = await advanceSync({ db, s3 });
   assert.equal(first.page.inserted, 3);
@@ -68,20 +68,20 @@ test("a second pass writes rows again but inserts nothing", async () => {
 });
 
 test("objects that disappeared from the bucket become missing, not deleted", async () => {
-  const { db, raw } = createTestDatabase();
+  const { db, raw } = await createTestDatabase();
   await runToCompletion({ db, s3: createMemoryS3({ objects: OBJECTS, pageSize: 1000 }) });
 
   const remaining = OBJECTS.filter((object) => object.key !== "Taxes/2025/return.docx");
   const { last } = await runToCompletion({ db, s3: createMemoryS3({ objects: remaining, pageSize: 1000 }) });
 
   assert.equal(last.page.missing, 1);
-  const gone = raw.prepare("SELECT status FROM documents WHERE object_key = 'Taxes/2025/return.docx'").get();
+  const gone = (await raw.query("SELECT status FROM documents WHERE object_key = 'Taxes/2025/return.docx'")).rows[0];
   assert.equal(gone.status, "missing");
-  assert.equal(raw.prepare("SELECT COUNT(*) AS total FROM documents").get().total, 3, "missing rows are retained");
+  assert.equal((await raw.query("SELECT COUNT(*)::int AS total FROM documents")).rows[0].total, 3, "missing rows are retained");
 });
 
 test("an interrupted pass resumes from its cursor instead of restarting", async () => {
-  const { db } = createTestDatabase();
+  const { db } = await createTestDatabase();
   const s3 = createMemoryS3({ objects: OBJECTS, pageSize: 2 });
 
   const first = await advanceSync({ db, s3 });
@@ -96,7 +96,7 @@ test("an interrupted pass resumes from its cursor instead of restarting", async 
 });
 
 test("restart abandons the cursor and opens a new generation", async () => {
-  const { db } = createTestDatabase();
+  const { db } = await createTestDatabase();
   const s3 = createMemoryS3({ objects: OBJECTS, pageSize: 2 });
 
   const first = await advanceSync({ db, s3 });
@@ -110,7 +110,7 @@ test("restart abandons the cursor and opens a new generation", async () => {
 });
 
 test("records reused from an earlier generation are not marked missing mid-pass", async () => {
-  const { db, raw } = createTestDatabase();
+  const { db, raw } = await createTestDatabase();
   await runToCompletion({ db, s3: createMemoryS3({ objects: OBJECTS, pageSize: 1000 }) });
 
   // A new pass that fails on its first page must leave the catalog intact.
@@ -120,11 +120,26 @@ test("records reused from an earlier generation are not marked missing mid-pass"
     },
   };
   await assert.rejects(() => advanceSync({ db, s3: failing }));
-  assert.equal(raw.prepare("SELECT COUNT(*) AS total FROM documents WHERE status = 'missing'").get().total, 0);
+  assert.equal((await raw.query("SELECT COUNT(*)::int AS total FROM documents WHERE status = 'missing'")).rows[0].total, 0);
+});
+
+test("an empty listing never marks the catalog missing", async () => {
+  const { db, raw } = await createTestDatabase();
+  await runToCompletion({ db, s3: createMemoryS3({ objects: OBJECTS, pageSize: 1000 }) });
+
+  // An empty bucket is indistinguishable from a broken listing at the state
+  // machine level. Restarting against it must complete without deleting or
+  // flagging a single catalogue row.
+  const result = await advanceSync({ db, s3: createMemoryS3({ objects: [], pageSize: 1000 }), restart: true });
+  assert.equal(result.sync.status, "completed");
+  assert.equal(result.sync.objectsSeen, 0);
+  assert.equal(result.page.missing, 0);
+  assert.equal((await raw.query("SELECT COUNT(*)::int AS total FROM documents WHERE status = 'missing'")).rows[0].total, 0);
+  assert.equal((await raw.query("SELECT COUNT(*)::int AS total FROM documents")).rows[0].total, 3);
 });
 
 test("failSync redacts signed query strings into a bounded reason", async () => {
-  const { db, raw } = createTestDatabase();
+  const { db, raw } = await createTestDatabase();
   await runToCompletion({ db, s3: createMemoryS3({ objects: OBJECTS, pageSize: 1000 }) });
 
   const error = Object.assign(new Error("GetObject failed X-Amz-Signature=deadbeef&X-Amz-Expires=900"), { name: "AccessDenied" });
@@ -134,20 +149,20 @@ test("failSync redacts signed query strings into a bounded reason", async () => 
   assert.match(row.error, /X-Amz-<redacted>/);
   assert.doesNotMatch(row.error, /deadbeef/);
 
-  const stored = raw.prepare("SELECT status, error FROM sync_state WHERE id = 1").get();
+  const stored = (await raw.query("SELECT status, error FROM sync_state WHERE id = 1")).rows[0];
   assert.equal(stored.status, "failed");
   assert.doesNotMatch(stored.error, /deadbeef/);
 });
 
-test("each sync call asks S3 for the D1-safe page size", async () => {
-  const { db } = createTestDatabase();
+test("each sync call asks S3 for one bounded 250-object page", async () => {
+  const { db } = await createTestDatabase();
   const s3 = createMemoryS3({ objects: OBJECTS, pageSize: 1000 });
   await advanceSync({ db, s3 });
-  assert.equal(s3.calls[0].maxKeys, 250, "one 250-object upsert batch per invocation keeps D1 under its burst limit");
+  assert.equal(s3.calls[0].maxKeys, 250, "one 250-object upsert batch per invocation keeps a sync page to a handful of statements");
 });
 
 test("syncView exposes state without keys or credentials", async () => {
-  const { db } = createTestDatabase();
+  const { db } = await createTestDatabase();
   await runToCompletion({ db, s3: createMemoryS3({ objects: OBJECTS, pageSize: 1000 }) });
   const view = syncView(await loadSyncRow(db));
   assert.equal(view.status, "completed");

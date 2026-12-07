@@ -1,15 +1,16 @@
-// The catalog: every D1 read and write for documents, tags, correspondents,
-// document types, notes, saved searches, exclusion rules and sync state.
+// The catalogue: every PostgreSQL read and write for documents, tags,
+// correspondents, document types, notes, saved searches, exclusion rules and
+// sync state.
 //
-// All statements are bounded (limit + keyset cursor, never an unbounded scan),
-// all object-shaped reads carry the exclusion predicate, and bulk operations use
-// json_each() so one statement handles up to 100 ids without exhausting D1's
-// 100-bound-parameter or 50-query-per-invocation limits.
+// Every statement is bounded (limit + keyset cursor, never an unbounded scan).
+// Listings use the `documents.is_excluded` flag, which the write paths maintain,
+// so a browse request costs two statements (page + tags) plus an optional tag
+// tree, and the exclusion rules are not re-read on every page.
 //
 // No document content is stored or returned here: rows are metadata only.
 
 import { MAX_BULK_DOCUMENTS, ValidationError, requireId, requireString, optionalString, optionalDate, optionalId } from "./http.mjs";
-import { exclusionPredicate, isExcludedKey, MAX_RULES, normalizePattern } from "./exclusions.mjs";
+import { MAX_RULES, isExcludedKey, normalizePattern } from "./exclusions.mjs";
 import {
   buildCursorClause,
   buildOrder,
@@ -22,8 +23,6 @@ import {
   parsePageSize,
 } from "./filters.mjs";
 
-// The sort columns are selected alongside the row so the next keyset cursor can
-// read the exact value the ORDER BY used, without a second query.
 const DOCUMENT_COLUMNS = `d.id, d.bucket, d.object_key, d.filename, d.folder, d.mime_type, d.extension,
   d.size_bytes, d.etag, d.s3_last_modified, d.doc_date, d.correspondent_id, d.document_type_id,
   d.status, d.reviewed_at, d.first_seen_at, d.last_seen_at, d.updated_at,
@@ -36,6 +35,12 @@ const DOCUMENT_JOINS = `FROM documents d
   LEFT JOIN correspondents c ON c.id = d.correspondent_id
   LEFT JOIN document_types t ON t.id = d.document_type_id`;
 
+/** Timestamps leave the API as ISO-8601 UTC strings, never as Date objects. */
+function iso(value) {
+  if (value === null || value === undefined) return null;
+  return value instanceof Date ? value.toISOString() : String(value);
+}
+
 function toDocument(row) {
   if (!row) return null;
   return {
@@ -46,19 +51,19 @@ function toDocument(row) {
     folder: row.folder,
     mimeType: row.mime_type,
     extension: row.extension,
-    size: row.size_bytes,
+    size: Number(row.size_bytes),
     etag: row.etag,
-    s3LastModified: row.s3_last_modified,
-    documentDate: row.doc_date,
+    s3LastModified: iso(row.s3_last_modified),
+    documentDate: row.doc_date ?? null,
     correspondentId: row.correspondent_id,
     correspondentName: row.correspondent_name ?? null,
     documentTypeId: row.document_type_id,
     documentTypeName: row.document_type_name ?? null,
     status: row.status,
-    reviewedAt: row.reviewed_at,
-    firstSeenAt: row.first_seen_at,
-    lastSeenAt: row.last_seen_at,
-    updatedAt: row.updated_at,
+    reviewedAt: iso(row.reviewed_at),
+    firstSeenAt: iso(row.first_seen_at),
+    lastSeenAt: iso(row.last_seen_at),
+    updatedAt: iso(row.updated_at),
     tags: [],
     notes: undefined,
   };
@@ -76,14 +81,12 @@ function toTag(row) {
 }
 
 export async function loadExclusionRules(db) {
-  const { results } = await db.prepare("SELECT id, kind, pattern, pattern_norm, note FROM exclusion_rules ORDER BY id").all();
-  return results || [];
+  return db.many("SELECT id, kind, pattern, pattern_norm, note FROM exclusion_rules ORDER BY id");
 }
 
 /** Loads the tag tree once: it is small enough to expand descendants in JS. */
 export async function loadTagTree(db) {
-  const { results } = await db.prepare("SELECT id, name, name_norm, parent_id, color, description FROM tags ORDER BY name_norm").all();
-  return results || [];
+  return db.many("SELECT id, name, name_norm, parent_id, color, description FROM tags ORDER BY name_norm");
 }
 
 export function descendantIds(tree, tagIds) {
@@ -109,18 +112,16 @@ export function descendantIds(tree, tagIds) {
 async function attachTags(db, documents) {
   if (!documents.length) return documents;
   const ids = documents.map((document) => document.id);
-  const { results } = await db
-    .prepare(
-      `SELECT dt.document_id, t.id, t.name, t.parent_id, t.color
+  const rows = await db.many(
+    `SELECT dt.document_id, t.id, t.name, t.parent_id, t.color
        FROM document_tags dt JOIN tags t ON t.id = dt.tag_id
-       WHERE dt.document_id IN (SELECT value FROM json_each(?))
+       WHERE dt.document_id = any(?::int[])
        ORDER BY t.name_norm`,
-    )
-    .bind(JSON.stringify(ids))
-    .all();
+    [ids],
+  );
 
   const byDocument = new Map();
-  for (const row of results || []) {
+  for (const row of rows) {
     const list = byDocument.get(row.document_id) || [];
     list.push({ id: row.id, name: row.name, parentId: row.parent_id ?? null, color: row.color ?? null });
     byDocument.set(row.document_id, list);
@@ -130,21 +131,19 @@ async function attachTags(db, documents) {
 }
 
 /**
- * Lists catalog documents for a filter set.
+ * Lists catalogue documents for a filter set.
  *
- * Returns one page, the total matching count and the next cursor. Two D1 reads
- * for the page (rows, tags) plus one count: no per-document query.
+ * Page one costs a rows query, a count query and a tag query. Later pages read
+ * the total from the cursor, so they cost two statements whatever the page size.
  */
 export async function listDocuments(db, filters, { limit, cursor } = {}) {
-  const rules = await loadExclusionRules(db);
   const tree = filters.tagIds.length && filters.includeTagDescendants ? await loadTagTree(db) : [];
   const tagIds = filters.includeTagDescendants ? descendantIds(tree, filters.tagIds) : filters.tagIds;
-  const exclusions = exclusionPredicate(rules, "d.object_key_norm");
 
   const sort = filters.sort;
   const direction = filters.direction || defaultDirection(sort);
   const order = buildOrder(sort, direction);
-  const where = buildWhere(filters, { exclusions, tagIds });
+  const where = buildWhere(filters, { tagIds });
 
   const pageSize = parsePageSize(limit);
   const decodedCursor = decodeCursor(cursor, { sort, direction });
@@ -153,20 +152,23 @@ export async function listDocuments(db, filters, { limit, cursor } = {}) {
   const pageWhere = cursorClause ? `${where.sql} AND ${cursorClause.sql}` : where.sql;
   const pageParams = cursorClause ? [...where.params, ...cursorClause.params] : [...where.params];
 
-  const [page, count] = await Promise.all([
-    db
-      .prepare(
-        `SELECT ${DOCUMENT_COLUMNS} ${DOCUMENT_JOINS} WHERE ${pageWhere} ORDER BY ${order} LIMIT ?`,
-      )
-      .bind(...pageParams, pageSize + 1)
-      .all(),
-    db.prepare(`SELECT COUNT(*) AS total ${DOCUMENT_JOINS} WHERE ${where.sql}`).bind(...where.params).all(),
-  ]);
+  const rows = await db.many(
+    `SELECT ${DOCUMENT_COLUMNS} ${DOCUMENT_JOINS} WHERE ${pageWhere} ORDER BY ${order} LIMIT ?`,
+    [...pageParams, pageSize + 1],
+  );
 
-  const rows = page.results || [];
   const hasMore = rows.length > pageSize;
   const pageRows = hasMore ? rows.slice(0, pageSize) : rows;
   const documents = await attachTags(db, pageRows.map(toDocument));
+
+  // An exact total on page one only. `COUNT(*) OVER ()` would force Postgres to
+  // process the whole matching set before returning a single page, so the count
+  // stays a separate, first-page-only statement and the cursor carries it on.
+  let total = decodedCursor?.total;
+  if (total === null || total === undefined) {
+    const counted = await db.one(`SELECT COUNT(*)::int AS total ${DOCUMENT_JOINS} WHERE ${where.sql}`, where.params);
+    total = counted?.total ?? 0;
+  }
 
   const last = pageRows[pageRows.length - 1];
   const sortValueColumn = {
@@ -178,13 +180,21 @@ export async function listDocuments(db, filters, { limit, cursor } = {}) {
     added: "sort_first_seen_at",
   }[sort];
 
-  const nextCursor = hasMore && last
-    ? encodeCursor({ sort, direction, value: last[sortValueColumn] ?? null, id: last.id })
-    : null;
+  const lastValue = last ? last[sortValueColumn] : null;
+  const nextCursor =
+    hasMore && last
+      ? encodeCursor({
+          sort,
+          direction,
+          value: lastValue instanceof Date ? lastValue.toISOString() : lastValue ?? null,
+          id: last.id,
+          total,
+        })
+      : null;
 
   return {
     documents,
-    total: count.results?.[0]?.total ?? 0,
+    total,
     pageSize,
     hasMore,
     nextCursor,
@@ -197,16 +207,13 @@ export async function listDocuments(db, filters, { limit, cursor } = {}) {
 export async function getDocument(db, id, { includeMissing = false, withNotes = false } = {}) {
   const documentId = requireId(id);
   const rules = await loadExclusionRules(db);
-  const exclusions = exclusionPredicate(rules, "d.object_key_norm");
   const statusClause = includeMissing ? "1 = 1" : "d.status = 'catalogued'";
 
-  const row = await db
-    .prepare(
-      `SELECT ${DOCUMENT_COLUMNS} ${DOCUMENT_JOINS}
-       WHERE d.id = ? AND ${statusClause} ${exclusions.sql ? `AND ${exclusions.sql}` : ""}`,
-    )
-    .bind(documentId, ...exclusions.params)
-    .first();
+  const row = await db.one(
+    `SELECT ${DOCUMENT_COLUMNS} ${DOCUMENT_JOINS}
+       WHERE d.id = ? AND ${statusClause} AND NOT d.is_excluded`,
+    [documentId],
+  );
 
   if (!row) return null;
   if (isExcludedKey(rules, row.object_key)) return null;
@@ -215,16 +222,16 @@ export async function getDocument(db, id, { includeMissing = false, withNotes = 
   await attachTags(db, [document]);
 
   if (withNotes) {
-    const { results } = await db
-      .prepare("SELECT id, body, created_by, created_at, updated_at FROM notes WHERE document_id = ? ORDER BY created_at DESC, id DESC LIMIT 100")
-      .bind(documentId)
-      .all();
-    document.notes = (results || []).map((note) => ({
+    const notes = await db.many(
+      "SELECT id, body, created_by, created_at, updated_at FROM notes WHERE document_id = ? ORDER BY created_at DESC, id DESC LIMIT 100",
+      [documentId],
+    );
+    document.notes = notes.map((note) => ({
       id: note.id,
       body: note.body,
       createdBy: note.created_by ?? null,
-      createdAt: note.created_at,
-      updatedAt: note.updated_at,
+      createdAt: iso(note.created_at),
+      updatedAt: iso(note.updated_at),
     }));
   }
 
@@ -236,24 +243,19 @@ export async function listFolders(db, path, { limit = 2000 } = {}) {
   const rawPath = String(path ?? "").trim().replace(/^\/+/, "");
   if (rawPath.includes("..")) throw new ValidationError("Invalid folder");
   const pathPrefix = rawPath ? `${rawPath.replace(/\/*$/, "")}/` : "";
-  const rules = await loadExclusionRules(db);
-  const exclusions = exclusionPredicate(rules, "d.object_key_norm");
 
   const prefixNorm = normalizeText(pathPrefix);
-  const { results } = await db
-    .prepare(
-      `SELECT d.folder AS folder, COUNT(*) AS count
+  const rows = await db.many(
+    `SELECT d.folder AS folder, COUNT(*)::int AS count
        FROM documents d
-       WHERE d.status = 'catalogued' ${exclusions.sql ? `AND ${exclusions.sql}` : ""}
-         AND substr(d.object_key_norm, 1, ?) = ?
+       WHERE d.status = 'catalogued' AND NOT d.is_excluded
+         AND left(d.object_key_norm, ?) = ?
        GROUP BY d.folder
        ORDER BY d.folder
        LIMIT ?`,
-    )
-    .bind(...exclusions.params, prefixNorm.length, prefixNorm, limit + 1)
-    .all();
+    [prefixNorm.length, prefixNorm, limit + 1],
+  );
 
-  const rows = results || [];
   const truncated = rows.length > limit;
   const pathLower = pathPrefix.toLowerCase();
   const folders = new Map();
@@ -292,23 +294,27 @@ export async function listFolders(db, path, { limit = 2000 } = {}) {
 }
 
 export async function listTagsWithCounts(db) {
-  const rules = await loadExclusionRules(db);
-  const exclusions = exclusionPredicate(rules, "d.object_key_norm");
-  const { results } = await db
-    .prepare(
-      `SELECT t.id, t.name, t.name_norm, t.parent_id, t.color, t.description,
-              (SELECT COUNT(*) FROM document_tags dt JOIN documents d ON d.id = dt.document_id
-               WHERE dt.tag_id = t.id AND d.status = 'catalogued' ${exclusions.sql ? `AND ${exclusions.sql}` : ""}) AS document_count
+  const rows = await db.many(
+    `SELECT t.id, t.name, t.name_norm, t.parent_id, t.color, t.description,
+            COALESCE(c.document_count, 0)::int AS document_count
        FROM tags t
-       ORDER BY t.name_norm`,
-    )
-    .bind(...exclusions.params)
-    .all();
-  return (results || []).map(toTag);
+       LEFT JOIN (
+         SELECT dt.tag_id, COUNT(*)::int AS document_count
+           FROM document_tags dt JOIN documents d ON d.id = dt.document_id
+          WHERE d.status = 'catalogued' AND NOT d.is_excluded
+          GROUP BY dt.tag_id
+       ) c ON c.tag_id = t.id
+      ORDER BY t.name_norm`,
+  );
+  return rows.map(toTag);
+}
+
+function isUniqueViolation(error) {
+  return error?.code === "23505";
 }
 
 function tagConflict(error) {
-  if (/UNIQUE/i.test(String(error?.message))) {
+  if (isUniqueViolation(error)) {
     return Object.assign(new Error("A tag with that name already exists"), { status: 409 });
   }
   return error;
@@ -322,16 +328,16 @@ export async function createTag(db, body) {
   if (color && !/^#[0-9a-fA-F]{3,8}$/.test(color)) throw new ValidationError("color must be a hex colour");
 
   if (parentId !== null) {
-    const parent = await db.prepare("SELECT id FROM tags WHERE id = ?").bind(parentId).first();
+    const parent = await db.one("SELECT id FROM tags WHERE id = ?", [parentId]);
     if (!parent) throw new ValidationError("Parent tag does not exist");
   }
 
   try {
-    const result = await db
-      .prepare("INSERT INTO tags (name, name_norm, parent_id, color, description) VALUES (?, ?, ?, ?, ?)")
-      .bind(name, normalizeText(name), parentId, color, description)
-      .run();
-    return { id: result.meta?.last_row_id ?? null, name, parentId, color, description };
+    const created = await db.one(
+      "INSERT INTO tags (name, name_norm, parent_id, color, description) VALUES (?, ?, ?, ?, ?) RETURNING id",
+      [name, normalizeText(name), parentId, color, description],
+    );
+    return { id: created?.id ?? null, name, parentId, color, description };
   } catch (error) {
     throw tagConflict(error);
   }
@@ -344,41 +350,33 @@ async function tagSubtreeIds(db, tagId) {
 
 export async function updateTag(db, id, body) {
   const tagId = requireId(id);
-  const existing = await db.prepare("SELECT id, name, parent_id FROM tags WHERE id = ?").bind(tagId).first();
+  const existing = await db.one("SELECT id, name, parent_id, color, description FROM tags WHERE id = ?", [tagId]);
   if (!existing) return null;
 
   const name = body.name === undefined ? existing.name : requireString(body.name, "name", { max: 80 });
   const parentId = body.parentId === undefined ? existing.parent_id : optionalId(body.parentId, "parentId");
-  const color = body.color === undefined ? undefined : optionalString(body.color, "color", { max: 20 });
-  const description = body.description === undefined ? undefined : optionalString(body.description, "description", { max: 500 });
+  const color = body.color === undefined ? existing.color : optionalString(body.color, "color", { max: 20 });
+  const description = body.description === undefined ? existing.description : optionalString(body.description, "description", { max: 500 });
 
   if (color && !/^#[0-9a-fA-F]{3,8}$/.test(color)) throw new ValidationError("color must be a hex colour");
   if (parentId !== null) {
     if (parentId === tagId) throw new ValidationError("A tag cannot be its own parent");
-    const parent = await db.prepare("SELECT id FROM tags WHERE id = ?").bind(parentId).first();
+    const parent = await db.one("SELECT id FROM tags WHERE id = ?", [parentId]);
     if (!parent) throw new ValidationError("Parent tag does not exist");
     const subtree = await tagSubtreeIds(db, tagId);
     if (subtree.has(parentId)) throw new ValidationError("That move would create a tag cycle");
   }
 
-  const sets = ["name = ?", "name_norm = ?", "parent_id = ?", "updated_at = datetime('now')"];
-  const params = [name, normalizeText(name), parentId];
-  if (color !== undefined) {
-    sets.push("color = ?");
-    params.push(color);
-  }
-  if (description !== undefined) {
-    sets.push("description = ?");
-    params.push(description);
-  }
-
   try {
-    await db.prepare(`UPDATE tags SET ${sets.join(", ")} WHERE id = ?`).bind(...params, tagId).run();
+    await db.query(
+      "UPDATE tags SET name = ?, name_norm = ?, parent_id = ?, color = ?, description = ?, updated_at = now() WHERE id = ?",
+      [name, normalizeText(name), parentId, color, description, tagId],
+    );
   } catch (error) {
     throw tagConflict(error);
   }
 
-  return toTag({ id: tagId, name, parent_id: parentId, color: color === undefined ? undefined : color, description });
+  return toTag({ id: tagId, name, parent_id: parentId, color, description });
 }
 
 /** Merges `id` into `intoId`, reparenting children and moving every link. */
@@ -387,34 +385,31 @@ export async function mergeTags(db, id, intoId) {
   const targetId = requireId(intoId, "intoId");
   if (sourceId === targetId) throw new ValidationError("A tag cannot be merged into itself");
 
-  const source = await db.prepare("SELECT id FROM tags WHERE id = ?").bind(sourceId).first();
-  const target = await db.prepare("SELECT id FROM tags WHERE id = ?").bind(targetId).first();
+  const source = await db.one("SELECT id FROM tags WHERE id = ?", [sourceId]);
+  const target = await db.one("SELECT id FROM tags WHERE id = ?", [targetId]);
   if (!source || !target) throw new ValidationError("Both tags must exist");
 
   const subtree = await tagSubtreeIds(db, sourceId);
   if (subtree.has(targetId)) throw new ValidationError("Cannot merge a tag into one of its own descendants");
 
-  await db.batch([
-    db
-      .prepare(
-        `INSERT OR IGNORE INTO document_tags (document_id, tag_id)
-         SELECT document_id, ? FROM document_tags WHERE tag_id = ?`,
-      )
-      .bind(targetId, sourceId),
-    db.prepare("UPDATE tags SET parent_id = ?, updated_at = datetime('now') WHERE parent_id = ?").bind(targetId, sourceId),
-    db.prepare("DELETE FROM tags WHERE id = ?").bind(sourceId),
-  ]);
+  await db.transaction(async (tx) => {
+    await tx.query(
+      `INSERT INTO document_tags (document_id, tag_id)
+       SELECT document_id, ? FROM document_tags WHERE tag_id = ?
+       ON CONFLICT DO NOTHING`,
+      [targetId, sourceId],
+    );
+    await tx.query("UPDATE tags SET parent_id = ?, updated_at = now() WHERE parent_id = ?", [targetId, sourceId]);
+    await tx.query("DELETE FROM tags WHERE id = ?", [sourceId]);
+  });
 
   return { merged: sourceId, into: targetId };
 }
 
 export async function deleteTag(db, id) {
   const tagId = requireId(id);
-  const existing = await db.prepare("SELECT id FROM tags WHERE id = ?").bind(tagId).first();
-  if (!existing) return false;
-  // document_tags rows cascade; child tags fall back to the root (SET NULL).
-  await db.prepare("DELETE FROM tags WHERE id = ?").bind(tagId).run();
-  return true;
+  const result = await db.query("DELETE FROM tags WHERE id = ?", [tagId]);
+  return result.rowCount > 0;
 }
 
 export async function setDocumentTags(db, id, tagIds) {
@@ -423,17 +418,16 @@ export async function setDocumentTags(db, id, tagIds) {
   if (ids.length > 50) throw new ValidationError("At most 50 tags per document");
 
   if (ids.length) {
-    const { results } = await db
-      .prepare("SELECT id FROM tags WHERE id IN (SELECT value FROM json_each(?))")
-      .bind(JSON.stringify(ids))
-      .all();
-    if ((results || []).length !== ids.length) throw new ValidationError("One or more tags do not exist");
+    const rows = await db.many("SELECT id FROM tags WHERE id = any(?::int[])", [ids]);
+    if (rows.length !== ids.length) throw new ValidationError("One or more tags do not exist");
   }
 
-  await db.batch([
-    db.prepare("DELETE FROM document_tags WHERE document_id = ?").bind(documentId),
-    db.prepare("INSERT INTO document_tags (document_id, tag_id) SELECT ?, value FROM json_each(?)").bind(documentId, JSON.stringify(ids)),
-  ]);
+  await db.transaction(async (tx) => {
+    await tx.query("DELETE FROM document_tags WHERE document_id = ?", [documentId]);
+    if (ids.length) {
+      await tx.query("INSERT INTO document_tags (document_id, tag_id) SELECT ?, unnest(?::int[])", [documentId, ids]);
+    }
+  });
 
   return ids;
 }
@@ -460,8 +454,11 @@ export async function updateDocument(db, id, body, actor) {
 
   const sets = fields.map((field) => `${field} = ?`);
   const params = fields.map((field) => patch[field]);
-  sets.push("updated_at = datetime('now')");
-  await db.prepare(`UPDATE documents SET ${sets.join(", ")} WHERE id = ?`).bind(...params, documentId).run();
+  await db.query(
+    `UPDATE documents SET ${sets.join(", ")}, updated_at = now()
+      WHERE id = ? AND NOT is_excluded AND NOT document_key_is_excluded(object_key_norm)`,
+    [...params, documentId],
+  );
 
   return getDocument(db, documentId, { includeMissing: true, withNotes: true });
 }
@@ -474,54 +471,29 @@ export function normalizeBulkIds(value) {
 }
 
 /**
- * Bulk metadata edit. Every effect is one statement over a JSON id array, so the
- * invocation never approaches the 50-query ceiling.
+ * Bulk metadata edit. Every effect is one statement over an int array, inside
+ * one transaction, so 100 documents never become 100 statements.
  */
 export async function bulkUpdateDocuments(db, body, actor) {
   const ids = normalizeBulkIds(body.ids);
   // Bulk edits must respect exclusions too; silently narrow the set to visible
   // rows so a hand-built request cannot mutate or tag a hidden document.
-  const rules = await loadExclusionRules(db);
-  const exclusions = exclusionPredicate(rules, "object_key_norm");
-  const { results: visibleRows } = await db
-    .prepare(
-      `SELECT id FROM documents WHERE id IN (SELECT value FROM json_each(?)) ${exclusions.sql ? `AND ${exclusions.sql}` : ""}`,
-    )
-    .bind(JSON.stringify(ids), ...exclusions.params)
-    .all();
-  const visibleIds = (visibleRows || []).map((row) => row.id);
-  const docIds = JSON.stringify(visibleIds);
-  const statements = [];
+  // The SQL function is re-applied here, not only the flag: a row written before
+  // its rule existed could carry a stale `is_excluded = false`.
+  const visibleRows = await db.many(
+    "SELECT id FROM documents WHERE id = any(?::int[]) AND NOT is_excluded AND NOT document_key_is_excluded(object_key_norm)",
+    [ids],
+  );
+  const visibleIds = visibleRows.map((row) => row.id);
   const summary = { documents: visibleIds.length };
 
   if (body.addTagIds !== undefined) {
     const addIds = [...new Set((body.addTagIds || []).map((value) => requireId(value, "addTagIds")))];
     if (addIds.length > 20) throw new ValidationError("At most 20 tags may be added at once");
-    if (addIds.length) {
-      statements.push(
-        db
-          .prepare(
-            `INSERT OR IGNORE INTO document_tags (document_id, tag_id)
-             SELECT docs.value, tags.value FROM json_each(?) AS docs, json_each(?) AS tags`,
-          )
-          .bind(docIds, JSON.stringify(addIds)),
-      );
-    }
     summary.addedTagIds = addIds;
   }
-
   if (body.removeTagIds !== undefined) {
-    const removeIds = [...new Set((body.removeTagIds || []).map((value) => requireId(value, "removeTagIds")))];
-    if (removeIds.length) {
-      statements.push(
-        db
-          .prepare(
-            "DELETE FROM document_tags WHERE tag_id IN (SELECT value FROM json_each(?)) AND document_id IN (SELECT value FROM json_each(?))",
-          )
-          .bind(JSON.stringify(removeIds), docIds),
-      );
-    }
-    summary.removedTagIds = removeIds;
+    summary.removedTagIds = [...new Set((body.removeTagIds || []).map((value) => requireId(value, "removeTagIds")))];
   }
 
   const sets = [];
@@ -543,39 +515,56 @@ export async function bulkUpdateDocuments(db, body, actor) {
     params.push(body.reviewed === true || body.reviewed === "true" ? new Date().toISOString() : null);
   }
 
-  if (sets.length) {
-    sets.push("updated_by = ?");
-    params.push(actor || null);
-    sets.push("updated_at = datetime('now')");
-    statements.push(
-      db
-        .prepare(`UPDATE documents SET ${sets.join(", ")} WHERE id IN (SELECT value FROM json_each(?))`)
-        .bind(...params, docIds),
-    );
-  }
+  const adds = summary.addedTagIds || [];
+  const removes = summary.removedTagIds || [];
+  const hasUpdate = sets.length > 0;
 
-  if (statements.length) await db.batch(statements);
+  if (!visibleIds.length || (!hasUpdate && !adds.length && !removes.length)) return summary;
+
+  await db.transaction(async (tx) => {
+    if (adds.length) {
+      await tx.query(
+        `INSERT INTO document_tags (document_id, tag_id)
+         SELECT d, t FROM unnest(?::int[]) AS d CROSS JOIN unnest(?::int[]) AS t
+         ON CONFLICT DO NOTHING`,
+        [visibleIds, adds],
+      );
+    }
+    if (removes.length) {
+      await tx.query("DELETE FROM document_tags WHERE tag_id = any(?::int[]) AND document_id = any(?::int[])", [removes, visibleIds]);
+    }
+    if (hasUpdate) {
+      sets.push("updated_by = ?");
+      params.push(actor || null);
+      await tx.query(`UPDATE documents SET ${sets.join(", ")}, updated_at = now() WHERE id = any(?::int[])`, [...params, visibleIds]);
+    }
+  });
+
   return summary;
 }
 
 export async function listCorrespondents(db) {
-  const rules = await loadExclusionRules(db);
-  const exclusions = exclusionPredicate(rules, "d.object_key_norm");
-  const statement = db.prepare(
-    `SELECT c.id, c.name, (SELECT COUNT(*) FROM documents d WHERE d.correspondent_id = c.id AND d.status = 'catalogued' ${exclusions.sql ? `AND ${exclusions.sql}` : ""}) AS document_count
-     FROM correspondents c ORDER BY c.name_norm`,
+  const rows = await db.many(
+    `SELECT c.id, c.name, COALESCE(x.document_count, 0)::int AS document_count
+       FROM correspondents c
+       LEFT JOIN (
+         SELECT d.correspondent_id, COUNT(*)::int AS document_count
+           FROM documents d
+          WHERE d.correspondent_id IS NOT NULL AND d.status = 'catalogued' AND NOT d.is_excluded
+          GROUP BY d.correspondent_id
+       ) x ON x.correspondent_id = c.id
+      ORDER BY c.name_norm`,
   );
-  const { results } = await (exclusions.params.length ? statement.bind(...exclusions.params) : statement).all();
-  return (results || []).map((row) => ({ id: row.id, name: row.name, documentCount: row.document_count }));
+  return rows.map((row) => ({ id: row.id, name: row.name, documentCount: row.document_count }));
 }
 
 export async function createCorrespondent(db, body) {
   const name = requireString(body.name, "name", { max: 120 });
   try {
-    const result = await db.prepare("INSERT INTO correspondents (name, name_norm) VALUES (?, ?)").bind(name, normalizeText(name)).run();
-    return { id: result.meta?.last_row_id ?? null, name };
+    const row = await db.one("INSERT INTO correspondents (name, name_norm) VALUES (?, ?) RETURNING id", [name, normalizeText(name)]);
+    return { id: row?.id ?? null, name };
   } catch (error) {
-    if (/UNIQUE/i.test(String(error?.message))) throw Object.assign(new Error("That correspondent already exists"), { status: 409 });
+    if (isUniqueViolation(error)) throw Object.assign(new Error("That correspondent already exists"), { status: 409 });
     throw error;
   }
 }
@@ -584,41 +573,42 @@ export async function renameCorrespondent(db, id, body) {
   const correspondentId = requireId(id);
   const name = requireString(body.name, "name", { max: 120 });
   try {
-    await db
-      .prepare("UPDATE correspondents SET name = ?, name_norm = ?, updated_at = datetime('now') WHERE id = ?")
-      .bind(name, normalizeText(name), correspondentId)
-      .run();
+    await db.query("UPDATE correspondents SET name = ?, name_norm = ?, updated_at = now() WHERE id = ?", [name, normalizeText(name), correspondentId]);
     return { id: correspondentId, name };
   } catch (error) {
-    if (/UNIQUE/i.test(String(error?.message))) throw Object.assign(new Error("That correspondent already exists"), { status: 409 });
+    if (isUniqueViolation(error)) throw Object.assign(new Error("That correspondent already exists"), { status: 409 });
     throw error;
   }
 }
 
 export async function deleteCorrespondent(db, id) {
   const correspondentId = requireId(id);
-  await db.prepare("DELETE FROM correspondents WHERE id = ?").bind(correspondentId).run();
+  await db.query("DELETE FROM correspondents WHERE id = ?", [correspondentId]);
   return true;
 }
 
 export async function listDocumentTypes(db) {
-  const rules = await loadExclusionRules(db);
-  const exclusions = exclusionPredicate(rules, "d.object_key_norm");
-  const statement = db.prepare(
-    `SELECT t.id, t.name, (SELECT COUNT(*) FROM documents d WHERE d.document_type_id = t.id AND d.status = 'catalogued' ${exclusions.sql ? `AND ${exclusions.sql}` : ""}) AS document_count
-     FROM document_types t ORDER BY t.name_norm`,
+  const rows = await db.many(
+    `SELECT t.id, t.name, COALESCE(x.document_count, 0)::int AS document_count
+       FROM document_types t
+       LEFT JOIN (
+         SELECT d.document_type_id, COUNT(*)::int AS document_count
+           FROM documents d
+          WHERE d.document_type_id IS NOT NULL AND d.status = 'catalogued' AND NOT d.is_excluded
+          GROUP BY d.document_type_id
+       ) x ON x.document_type_id = t.id
+      ORDER BY t.name_norm`,
   );
-  const { results } = await (exclusions.params.length ? statement.bind(...exclusions.params) : statement).all();
-  return (results || []).map((row) => ({ id: row.id, name: row.name, documentCount: row.document_count }));
+  return rows.map((row) => ({ id: row.id, name: row.name, documentCount: row.document_count }));
 }
 
 export async function createDocumentType(db, body) {
   const name = requireString(body.name, "name", { max: 120 });
   try {
-    const result = await db.prepare("INSERT INTO document_types (name, name_norm) VALUES (?, ?)").bind(name, normalizeText(name)).run();
-    return { id: result.meta?.last_row_id ?? null, name };
+    const row = await db.one("INSERT INTO document_types (name, name_norm) VALUES (?, ?) RETURNING id", [name, normalizeText(name)]);
+    return { id: row?.id ?? null, name };
   } catch (error) {
-    if (/UNIQUE/i.test(String(error?.message))) throw Object.assign(new Error("That document type already exists"), { status: 409 });
+    if (isUniqueViolation(error)) throw Object.assign(new Error("That document type already exists"), { status: 409 });
     throw error;
   }
 }
@@ -627,56 +617,54 @@ export async function renameDocumentType(db, id, body) {
   const typeId = requireId(id);
   const name = requireString(body.name, "name", { max: 120 });
   try {
-    await db
-      .prepare("UPDATE document_types SET name = ?, name_norm = ?, updated_at = datetime('now') WHERE id = ?")
-      .bind(name, normalizeText(name), typeId)
-      .run();
+    await db.query("UPDATE document_types SET name = ?, name_norm = ?, updated_at = now() WHERE id = ?", [name, normalizeText(name), typeId]);
     return { id: typeId, name };
   } catch (error) {
-    if (/UNIQUE/i.test(String(error?.message))) throw Object.assign(new Error("That document type already exists"), { status: 409 });
+    if (isUniqueViolation(error)) throw Object.assign(new Error("That document type already exists"), { status: 409 });
     throw error;
   }
 }
 
 export async function deleteDocumentType(db, id) {
   const typeId = requireId(id);
-  await db.prepare("DELETE FROM document_types WHERE id = ?").bind(typeId).run();
+  await db.query("DELETE FROM document_types WHERE id = ?", [typeId]);
   return true;
+}
+
+function toNote(row) {
+  return {
+    id: row.id,
+    body: row.body,
+    createdBy: row.created_by ?? null,
+    createdAt: iso(row.created_at),
+    updatedAt: iso(row.updated_at),
+  };
 }
 
 export async function listNotes(db, documentId) {
   const id = requireId(documentId);
-  const { results } = await db
-    .prepare("SELECT id, body, created_by, created_at, updated_at FROM notes WHERE document_id = ? ORDER BY created_at DESC, id DESC LIMIT 200")
-    .bind(id)
-    .all();
-  return (results || []).map((note) => ({
-    id: note.id,
-    body: note.body,
-    createdBy: note.created_by ?? null,
-    createdAt: note.created_at,
-    updatedAt: note.updated_at,
-  }));
+  const rows = await db.many(
+    "SELECT id, body, created_by, created_at, updated_at FROM notes WHERE document_id = ? ORDER BY created_at DESC, id DESC LIMIT 200",
+    [id],
+  );
+  return rows.map(toNote);
 }
 
 export async function createNote(db, documentId, body, actor) {
   const id = requireId(documentId);
   const text = requireString(body.body, "body", { max: 8000 });
-  const document = await db.prepare("SELECT id FROM documents WHERE id = ?").bind(id).first();
+  const document = await db.one("SELECT id FROM documents WHERE id = ?", [id]);
   if (!document) throw new ValidationError("Document does not exist");
 
-  const result = await db
-    .prepare("INSERT INTO notes (document_id, body, body_norm, created_by) VALUES (?, ?, ?, ?)")
-    .bind(id, text, normalizeText(text), actor || null)
-    .run();
-  return { id: result.meta?.last_row_id ?? null, body: text, createdBy: actor || null };
+  const row = await db.one(
+    "INSERT INTO notes (document_id, body, body_norm, created_by) VALUES (?, ?, ?, ?) RETURNING id",
+    [id, text, normalizeText(text), actor || null],
+  );
+  return { id: row?.id ?? null, body: text, createdBy: actor || null };
 }
 
 async function noteIsVisible(db, noteId) {
-  const row = await db
-    .prepare("SELECT d.object_key FROM notes n JOIN documents d ON d.id = n.document_id WHERE n.id = ?")
-    .bind(noteId)
-    .first();
+  const row = await db.one("SELECT d.object_key FROM notes n JOIN documents d ON d.id = n.document_id WHERE n.id = ?", [noteId]);
   if (!row) return false;
   return !isExcludedKey(await loadExclusionRules(db), row.object_key);
 }
@@ -685,71 +673,88 @@ export async function updateNote(db, noteId, body) {
   const id = requireId(noteId);
   const text = requireString(body.body, "body", { max: 8000 });
   if (!(await noteIsVisible(db, id))) return null;
-  await db
-    .prepare("UPDATE notes SET body = ?, body_norm = ?, updated_at = datetime('now') WHERE id = ?")
-    .bind(text, normalizeText(text), id)
-    .run();
+  await db.query("UPDATE notes SET body = ?, body_norm = ?, updated_at = now() WHERE id = ?", [text, normalizeText(text), id]);
   return { id, body: text };
 }
 
 export async function deleteNote(db, noteId) {
   const id = requireId(noteId);
   if (!(await noteIsVisible(db, id))) return false;
-  await db.prepare("DELETE FROM notes WHERE id = ?").bind(id).run();
+  await db.query("DELETE FROM notes WHERE id = ?", [id]);
   return true;
 }
 
+function parseStoredFilters(value) {
+  if (Array.isArray(value)) return {};
+  if (value && typeof value === "object") return value;
+  try {
+    const parsed = JSON.parse(value);
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
 export async function listSavedSearches(db) {
-  const { results } = await db
-    .prepare("SELECT id, name, filter_json, created_at, updated_at FROM saved_searches ORDER BY name")
-    .all();
-  return (results || []).map((row) => {
-    let filters = {};
-    try {
-      filters = JSON.parse(row.filter_json);
-    } catch {
-      filters = {};
-    }
-    return { id: row.id, name: row.name, filters, createdAt: row.created_at, updatedAt: row.updated_at };
-  });
+  const rows = await db.many("SELECT id, name, filter_json, created_at, updated_at FROM saved_searches ORDER BY name");
+  return rows.map((row) => ({
+    id: row.id,
+    name: row.name,
+    filters: parseStoredFilters(row.filter_json),
+    createdAt: iso(row.created_at),
+    updatedAt: iso(row.updated_at),
+  }));
 }
 
 export async function createSavedSearch(db, body) {
   const name = requireString(body.name, "name", { max: 120 });
   const filters = parseFilters(body.filters || {}, { allowUnknown: false });
-  const count = await db.prepare("SELECT COUNT(*) AS total FROM saved_searches").first();
+  const count = await db.one("SELECT COUNT(*)::int AS total FROM saved_searches");
   if ((count?.total ?? 0) >= 50) throw new ValidationError("At most 50 saved searches are supported");
 
-  const result = await db
-    .prepare("INSERT INTO saved_searches (name, filter_json) VALUES (?, ?)")
-    .bind(name, JSON.stringify(filters))
-    .run();
-  return { id: result.meta?.last_row_id ?? null, name, filters };
+  const row = await db.one("INSERT INTO saved_searches (name, filter_json) VALUES (?, ?::jsonb) RETURNING id", [
+    name,
+    JSON.stringify(filters),
+  ]);
+  return { id: row?.id ?? null, name, filters };
 }
 
 export async function updateSavedSearch(db, id, body) {
   const searchId = requireId(id);
-  const existing = await db.prepare("SELECT id, name, filter_json FROM saved_searches WHERE id = ?").bind(searchId).first();
+  const existing = await db.one("SELECT id, name, filter_json FROM saved_searches WHERE id = ?", [searchId]);
   if (!existing) return null;
 
   const name = body.name === undefined ? existing.name : requireString(body.name, "name", { max: 120 });
-  const filters = body.filters === undefined ? JSON.parse(existing.filter_json) : parseFilters(body.filters, { allowUnknown: false });
+  const filters = body.filters === undefined ? parseStoredFilters(existing.filter_json) : parseFilters(body.filters, { allowUnknown: false });
 
-  await db
-    .prepare("UPDATE saved_searches SET name = ?, filter_json = ?, updated_at = datetime('now') WHERE id = ?")
-    .bind(name, JSON.stringify(filters), searchId)
-    .run();
+  await db.query("UPDATE saved_searches SET name = ?, filter_json = ?::jsonb, updated_at = now() WHERE id = ?", [
+    name,
+    JSON.stringify(filters),
+    searchId,
+  ]);
   return { id: searchId, name, filters };
 }
 
 export async function deleteSavedSearch(db, id) {
   const searchId = requireId(id);
-  await db.prepare("DELETE FROM saved_searches WHERE id = ?").bind(searchId).run();
+  await db.query("DELETE FROM saved_searches WHERE id = ?", [searchId]);
   return true;
 }
 
 export async function listExclusions(db) {
   return loadExclusionRules(db);
+}
+
+/**
+ * Reapplies the rule set to stored rows. The WHERE keeps the update to rows
+ * whose flag actually changes, so adding an unrelated rule writes nothing.
+ */
+async function recalculateExclusions(db) {
+  await db.query(
+    `UPDATE documents
+        SET is_excluded = document_key_is_excluded(object_key_norm)
+      WHERE is_excluded IS DISTINCT FROM document_key_is_excluded(object_key_norm)`,
+  );
 }
 
 export async function createExclusion(db, body) {
@@ -760,72 +765,83 @@ export async function createExclusion(db, body) {
   if (!pattern) throw new ValidationError("pattern is required");
   if (pattern.includes("*")) throw new ValidationError("Patterns are literal; wildcards are not supported");
 
-  const existing = await db.prepare("SELECT COUNT(*) AS total FROM exclusion_rules").first();
+  const existing = await db.one("SELECT COUNT(*)::int AS total FROM exclusion_rules");
   if ((existing?.total ?? 0) >= MAX_RULES) throw new ValidationError(`At most ${MAX_RULES} exclusion rules are supported`);
 
   const patternNorm = normalizePattern(kind, pattern);
   try {
-    const result = await db
-      .prepare("INSERT INTO exclusion_rules (kind, pattern, pattern_norm, note) VALUES (?, ?, ?, ?)")
-      .bind(kind, pattern, patternNorm, note)
-      .run();
-    return { id: result.meta?.last_row_id ?? null, kind, pattern, note };
+    return await db.transaction(async (tx) => {
+      const created = await tx.one(
+        "INSERT INTO exclusion_rules (kind, pattern, pattern_norm, note) VALUES (?, ?, ?, ?) RETURNING id",
+        [kind, pattern, patternNorm, note],
+      );
+      await recalculateExclusions(tx);
+      return { id: created?.id ?? null, kind, pattern, note };
+    });
   } catch (error) {
-    if (/UNIQUE/i.test(String(error?.message))) throw Object.assign(new Error("That rule already exists"), { status: 409 });
+    if (isUniqueViolation(error)) throw Object.assign(new Error("That rule already exists"), { status: 409 });
     throw error;
   }
 }
 
 export async function deleteExclusion(db, id) {
   const ruleId = requireId(id);
-  await db.prepare("DELETE FROM exclusion_rules WHERE id = ?").bind(ruleId).run();
+  await db.transaction(async (tx) => {
+    await tx.query("DELETE FROM exclusion_rules WHERE id = ?", [ruleId]);
+    await recalculateExclusions(tx);
+  });
   return true;
 }
 
+/**
+ * Catalogue statistics. Two statements: one scan of `documents` for the counts,
+ * the byte total and the sync row, plus the extension histogram. This route is
+ * boot-only, never called per listing page.
+ */
 export async function catalogStats(db, { sizeBytes = null } = {}) {
-  const rules = await loadExclusionRules(db);
-  const exclusions = exclusionPredicate(rules, "d.object_key_norm");
-  const guard = exclusions.sql ? ` AND ${exclusions.sql}` : "";
+  const row = await db.one(
+    `SELECT
+       COUNT(*) FILTER (WHERE d.status = 'catalogued' AND NOT d.is_excluded)::int AS total,
+       COALESCE(SUM(d.size_bytes) FILTER (WHERE d.status = 'catalogued' AND NOT d.is_excluded), 0)::bigint AS bytes,
+       COUNT(*) FILTER (WHERE d.status = 'missing' AND NOT d.is_excluded)::int AS missing,
+       (SELECT COUNT(*)::int FROM tags) AS tags,
+       (SELECT COUNT(*)::int FROM correspondents) AS correspondents,
+       (SELECT COUNT(*)::int FROM document_types) AS document_types,
+       (SELECT COUNT(*)::int FROM notes) AS notes,
+       (SELECT COUNT(*)::int FROM saved_searches) AS saved_searches,
+       (SELECT COUNT(*)::int FROM exclusion_rules) AS exclusion_rules,
+       (SELECT row_to_json(s) FROM sync_state s WHERE s.id = 1) AS sync
+     FROM documents d`,
+  );
 
-  const [counts, byExtension, byStatus, tags, correspondents, types, notes, searches, sync] = await Promise.all([
-    db.prepare(`SELECT COUNT(*) AS total, COALESCE(SUM(d.size_bytes), 0) AS bytes FROM documents d WHERE d.status = 'catalogued'${guard}`).bind(...exclusions.params).all(),
-    db
-      .prepare(
-        `SELECT d.extension AS extension, COUNT(*) AS count, COALESCE(SUM(d.size_bytes), 0) AS bytes
-         FROM documents d WHERE d.status = 'catalogued'${guard}
-         GROUP BY d.extension ORDER BY count DESC LIMIT 40`,
-      )
-      .bind(...exclusions.params)
-      .all(),
-    db.prepare(`SELECT d.status AS status, COUNT(*) AS count FROM documents d WHERE 1 = 1${guard} GROUP BY d.status`).bind(...exclusions.params).all(),
-    db.prepare("SELECT COUNT(*) AS total FROM tags").all(),
-    db.prepare("SELECT COUNT(*) AS total FROM correspondents").all(),
-    db.prepare("SELECT COUNT(*) AS total FROM document_types").all(),
-    db.prepare("SELECT COUNT(*) AS total FROM notes").all(),
-    db.prepare("SELECT COUNT(*) AS total FROM saved_searches").all(),
-    db.prepare("SELECT * FROM sync_state WHERE id = 1").first(),
-  ]);
+  const extensions = await db.many(
+    `SELECT d.extension AS extension, COUNT(*)::int AS count, COALESCE(SUM(d.size_bytes), 0)::bigint AS bytes
+       FROM documents d
+      WHERE d.status = 'catalogued' AND NOT d.is_excluded
+      GROUP BY d.extension
+      ORDER BY count DESC, d.extension
+      LIMIT 40`,
+  );
 
-  const missing = (byStatus.results || []).find((row) => row.status === "missing")?.count ?? 0;
-
+  const sync = row?.sync ?? null;
   return {
     documents: {
-      total: counts.results?.[0]?.total ?? 0,
-      totalBytes: counts.results?.[0]?.bytes ?? 0,
-      missing,
-      byExtension: (byExtension.results || []).map((row) => ({
-        extension: row.extension || "",
-        count: row.count,
-        bytes: row.bytes,
+      total: row?.total ?? 0,
+      totalBytes: row?.bytes ?? 0,
+      missing: row?.missing ?? 0,
+      byExtension: extensions.map((entry) => ({
+        extension: entry.extension || "",
+        count: entry.count,
+        bytes: entry.bytes,
       })),
     },
     taxonomy: {
-      tags: tags.results?.[0]?.total ?? 0,
-      correspondents: correspondents.results?.[0]?.total ?? 0,
-      documentTypes: types.results?.[0]?.total ?? 0,
-      notes: notes.results?.[0]?.total ?? 0,
-      savedSearches: searches.results?.[0]?.total ?? 0,
-      exclusionRules: rules.length,
+      tags: row?.tags ?? 0,
+      correspondents: row?.correspondents ?? 0,
+      documentTypes: row?.document_types ?? 0,
+      notes: row?.notes ?? 0,
+      savedSearches: row?.saved_searches ?? 0,
+      exclusionRules: row?.exclusion_rules ?? 0,
     },
     storage: {
       databaseSizeBytes: sizeBytes ?? sync?.db_size_bytes ?? null,
@@ -851,18 +867,21 @@ export async function catalogStats(db, { sizeBytes = null } = {}) {
 }
 
 export async function inboxCount(db) {
-  const rules = await loadExclusionRules(db);
-  const exclusions = exclusionPredicate(rules, "d.object_key_norm");
-  const guard = exclusions.sql ? ` AND ${exclusions.sql}` : "";
-  const row = await db
-    .prepare(
-      `SELECT COUNT(*) AS total FROM documents d
-       WHERE d.status = 'catalogued'${guard}
-         AND (d.reviewed_at IS NULL OR d.correspondent_id IS NULL OR d.document_type_id IS NULL
-              OR NOT EXISTS (SELECT 1 FROM document_tags dt WHERE dt.document_id = d.id))`,
-    )
-    .bind(...exclusions.params)
-    .first();
+  const row = await db.one(
+    `SELECT COUNT(*)::int AS total FROM documents d
+      WHERE d.status = 'catalogued' AND NOT d.is_excluded
+        AND (d.reviewed_at IS NULL OR d.correspondent_id IS NULL OR d.document_type_id IS NULL
+             OR NOT EXISTS (SELECT 1 FROM document_tags dt WHERE dt.document_id = d.id))`,
+  );
   return row?.total ?? 0;
 }
 
+/** Best-effort database size for the storage line; never fails a request. */
+export async function databaseSize(db) {
+  try {
+    const row = await db.one("SELECT pg_database_size(current_database())::bigint AS size");
+    return row?.size ?? null;
+  } catch {
+    return null;
+  }
+}

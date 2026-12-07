@@ -30,6 +30,10 @@ console.log("Thresholds: lines 80, branches 80, functions 80\n");
 
 const args = [
   "--test",
+  // Same file set as `npm test`: the real-PostgreSQL gate and the workerd
+  // harness live under test/ but need credentials, so they are not part of the
+  // coverage run.
+  "test/*.test.mjs",
   "--experimental-test-coverage",
   "--test-coverage-lines=80",
   "--test-coverage-branches=80",

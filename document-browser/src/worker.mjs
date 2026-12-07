@@ -8,11 +8,13 @@
 //   5. unknown methods    -> 405; unknown paths -> 404
 //
 // Authentication runs before routing and before the asset binding, so a request
-// without a valid token reaches neither D1 nor S3 nor the UI. This mirrors the
+// without a valid token reaches neither the database nor S3 nor the UI. This mirrors the
 // sibling Workers in this repository; see docs/security.md for the shared model.
 
 import { authenticate as verifyAccessToken } from "./auth.mjs";
 import { handleApi } from "./api.mjs";
+import { createDb } from "./db.mjs";
+import { createPgConfig } from "./pg.mjs";
 import { CONTENT_SECURITY_POLICY, SECURITY_HEADERS, errorResponse, json } from "./http.mjs";
 import { S3Adapter } from "./s3.mjs";
 
@@ -42,11 +44,16 @@ function unauthorized(status = 401) {
  * Builds the Worker handler.
  *
  * `authenticate` and `createAdapter` are injectable so tests can prove that an
- * unauthenticated request never constructs an S3 client or touches D1, and the
+ * unauthenticated request never constructs an S3 client or a database client, and the
  * local development entry can supply a loopback-only caller without weakening
  * the production path.
  */
-export function createHandler({ authenticate = verifyAccessToken, createAdapter = (env) => new S3Adapter(env), now = () => new Date().toISOString() } = {}) {
+export function createHandler({
+  authenticate = verifyAccessToken,
+  createAdapter = (env) => new S3Adapter(env),
+  createDatabase = (env) => createDb(createPgConfig(env.HYPERDRIVE)),
+  now = () => new Date().toISOString(),
+} = {}) {
   async function handle(request, env, ctx) {
     const url = new URL(request.url);
     const path = url.pathname;
@@ -62,7 +69,7 @@ export function createHandler({ authenticate = verifyAccessToken, createAdapter 
       return json({ ok: true, service: "document-browser" });
     }
 
-    // One lazy S3 handle per request: routes that only read D1 never build one.
+    // One lazy S3 handle per request: routes that only read the catalogue never build one.
     let adapter = null;
     const getS3 = () => {
       if (!adapter) adapter = createAdapter(env);
@@ -78,11 +85,42 @@ export function createHandler({ authenticate = verifyAccessToken, createAdapter 
       }
       if (!auth?.ok) return unauthorized(auth?.status === 503 ? 503 : 401);
 
+      // One lazy database handle per API request. A route that never queries
+      // (and every unauthenticated request) never opens a connection, and the
+      // handle is closed whatever the outcome.
+      let database = null;
+      const getDb = () => {
+        if (!database) database = createDatabase(env);
+        return database;
+      };
+
+      let response;
       try {
-        return await handleApi({ request, env, url, path, claims: auth.claims, getS3, now });
+        response = await handleApi({ request, env, url, path, claims: auth.claims, getS3, getDb, now });
       } catch (error) {
-        return errorResponse(error);
+        response = errorResponse(error);
       }
+
+      if (database) {
+        const summary = database.summary();
+        const route = path.replace(/\/\d+/g, "/:id");
+        console.log(
+          JSON.stringify({
+            event: "db_request",
+            route,
+            method: request.method,
+            statements: summary.statements,
+            dbMs: summary.ms,
+            status: response.status,
+          }),
+        );
+        if (summary.statements > 25) {
+          console.warn(JSON.stringify({ event: "db_statement_budget", route, statements: summary.statements }));
+        }
+        await database.close();
+      }
+
+      return response;
     }
 
     if (request.method !== "GET" && request.method !== "HEAD") {

@@ -145,18 +145,47 @@ function presignDownload(env, document) {
 /**
  * Handles `/api/*` after authentication.
  *
- * `s3` is created lazily so a route that only touches D1 never constructs an S3
+ * `s3` is created lazily so a route that only touches the catalogue never
+ * constructs an S3
  * client, and an unauthenticated request never reaches storage at all.
  */
-export async function handleApi({ request, env, url, path, claims, getS3, now = () => new Date().toISOString() }) {
-  const db = env.DB;
-  if (!db) return json({ error: "database_not_configured", message: "The D1 binding is missing." }, 503);
-
-  const actor = actorOf(claims);
+export async function handleApi({ request, env, url, path, claims, getS3, getDb, now = () => new Date().toISOString() }) {
   const method = request.method;
 
+  // Migration cutover guard. Reads keep working; any mutation is refused with a
+  // clear, retryable error instead of writing to a database that is about to be
+  // replaced.
+  if ((env.WRITE_FREEZE === "1" || env.WRITE_FREEZE === "true") && method !== "GET" && method !== "HEAD") {
+    return json(
+      { error: "write_freeze", message: "The catalogue is being migrated and is temporarily read-only; retry shortly." },
+      503,
+      { "Retry-After": "60" },
+    );
+  }
+
+  let db;
+  try {
+    db = getDb();
+  } catch (error) {
+    if (error?.name === "DatabaseNotConfiguredError") {
+      return json({ error: "database_not_configured", message: error.message }, 503);
+    }
+    throw error;
+  }
+
+  const actor = actorOf(claims);
+
+  // Authenticated database probe: one statement, timing only. It never returns
+  // the host, user, database name or any driver diagnostic.
+  if (path === "/api/db/health" && method === "GET") {
+    const started = performance.now();
+    const row = await db.one("SELECT 1 AS ok");
+    return json({ ok: row?.ok === 1, latencyMs: Math.round(performance.now() - started) });
+  }
+
   if (path === "/api/bucket/status" && method === "GET") {
-    const sync = await loadSyncRow(db);
+    // catalogStats carries the sync row, so the status view costs two statements
+    // rather than reading sync_state twice.
     const stats = await catalogStats(db);
     return json({
       bucket: env.DOCUMENT_BROWSER_BUCKET || null,
@@ -164,7 +193,7 @@ export async function handleApi({ request, env, url, path, claims, getS3, now = 
       region: env.AWS_REGION || "us-east-1",
       customEndpoint: !!env.S3_ENDPOINT,
       readOnly: true,
-      sync: syncView(sync),
+      sync: stats.sync,
       documents: stats.documents,
       taxonomy: stats.taxonomy,
       storage: stats.storage,
@@ -179,7 +208,7 @@ export async function handleApi({ request, env, url, path, claims, getS3, now = 
       const result = await advanceSync({ db, s3: getS3(), now, restart });
       return json(result, 202);
     } catch (error) {
-      // Recording the failure needs D1 too, and an overloaded database can reject
+      // Recording the failure needs the database too, and an overloaded one can reject
       // that write as well. It must never mask the original error or turn a
       // retryable page into an opaque 500.
       let row = null;

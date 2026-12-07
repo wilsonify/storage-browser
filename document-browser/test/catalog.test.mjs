@@ -43,11 +43,12 @@ import {
   updateSavedSearch,
   updateTag,
 } from "../src/catalog.mjs";
-import { parseFilters } from "../src/filters.mjs";
+import { normalizeText, parseFilters } from "../src/filters.mjs";
+import { isExcludedKey } from "../src/exclusions.mjs";
 import { createTestDatabase, createTagRow, insertDocument } from "./helpers.mjs";
 
 async function seed() {
-  const { db, raw } = createTestDatabase();
+  const { db, raw } = await createTestDatabase();
   const irs = await createCorrespondent(db, { name: "IRS" });
   const bank = await createCorrespondent(db, { name: "Bank" });
   const returnType = await createDocumentType(db, { name: "Tax return" });
@@ -177,7 +178,7 @@ test("sorting by size and document date handles NULLs without losing rows", asyn
 
 test("single-document reads respect the exclusion guard and status", async () => {
   const { db, raw, ids: seeded } = await seed();
-  const excluded = raw.prepare("SELECT id FROM documents WHERE object_key = 'keys/id_rsa'").get().id;
+  const excluded = (await raw.query("SELECT id FROM documents WHERE object_key = 'keys/id_rsa'")).rows[0].id;
   assert.equal(await getDocument(db, excluded), null);
   assert.equal(await getDocument(db, seeded.missing), null);
   assert.equal((await getDocument(db, seeded.missing, { includeMissing: true })).status, "missing");
@@ -226,9 +227,9 @@ test("merging tags moves links, reparents children and removes the source", asyn
   const { db, raw, ids: seeded, tags } = await seed();
   await mergeTags(db, tags.taxes, tags.school);
 
-  const links = raw.prepare("SELECT COUNT(*) AS total FROM document_tags WHERE tag_id = ?").get(tags.taxes);
+  const links = (await raw.query("SELECT COUNT(*)::int AS total FROM document_tags WHERE tag_id = ?", [tags.taxes])).rows[0];
   assert.equal(links.total, 0);
-  assert.equal(raw.prepare("SELECT COUNT(*) AS total FROM tags WHERE id = ?").get(tags.taxes).total, 0);
+  assert.equal((await raw.query("SELECT COUNT(*)::int AS total FROM tags WHERE id = ?", [tags.taxes])).rows[0].total, 0);
 
   const document = await getDocument(db, seeded.taxReturn);
   assert.deepEqual(document.tags.map((tag) => tag.name), ["school"]);
@@ -364,14 +365,46 @@ test("stats report catalog size, extension histogram and sync state", async () =
   assert.equal(pdf.count, 2);
 });
 
-test("the sync upsert key and listing sort columns are indexed", async () => {
-  const { db } = createTestDatabase();
-  const unique = await db.prepare("EXPLAIN QUERY PLAN SELECT id FROM documents WHERE bucket = ? AND object_key = ?").bind("b", "k").all();
-  assert.match(unique.results.map((row) => row.detail).join(" "), /sqlite_autoindex_documents_1|documents_bucket_object_key/);
-  assert.match(unique.results.map((row) => row.detail).join(" "), /\(bucket=\? AND object_key=\?\)/);
+test("the SQL rule function and the JavaScript matcher agree on tricky keys", async () => {
+  const { db } = await createTestDatabase();
+  const rules = await db.many("SELECT kind, pattern, pattern_norm FROM exclusion_rules");
+  const keys = [
+    ".git",
+    ".git/config",
+    "a/.git/HEAD",
+    "a/.gitignore",
+    "git/config",
+    "keys/id_rsa",
+    "KEYS/id_rsa",
+    "School/keys/id_rsa",
+    "mykeys/x",
+    ".GIT/objects/x",
+    "Café/notes.txt",
+  ];
+  for (const key of keys) {
+    const sql = await db.one("SELECT document_key_is_excluded(?) AS excluded", [normalizeText(key)]);
+    assert.equal(sql.excluded, isExcludedKey(rules, key), `rule disagreement on ${key}`);
+  }
+});
 
-  const byKey = await db
-    .prepare("EXPLAIN QUERY PLAN SELECT id FROM documents ORDER BY object_key_norm LIMIT 10")
-    .all();
-  assert.match(byKey.results.map((row) => row.detail).join(" "), /documents_obj_key_norm_idx/);
+test("the PostgreSQL schema indexes the upsert key and both listing sorts", async () => {
+  const { db } = await createTestDatabase();
+  const unique = await db.many(
+    "SELECT conname FROM pg_constraint WHERE conrelid = 'documents'::regclass AND contype = 'u'",
+  );
+  assert.equal(unique.length, 1, "bucket/object_key identity is enforced by a unique constraint");
+
+  const indexes = (await db.many("SELECT indexname FROM pg_indexes WHERE schemaname = current_schema()")).map((row) => row.indexname);
+  for (const name of [
+    "documents_obj_key_norm_idx",
+    "documents_filename_norm_idx",
+    "documents_visible_path_idx",
+    "documents_visible_name_idx",
+    "documents_visible_added_idx",
+  ]) {
+    assert.ok(indexes.includes(name), `missing index ${name}`);
+  }
+
+  const plan = await db.many("EXPLAIN SELECT id FROM documents WHERE bucket = ? AND object_key = ?", ["b", "k"]);
+  assert.ok(plan.length > 0, "the planner answers the upsert lookup");
 });

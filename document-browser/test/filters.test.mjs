@@ -16,7 +16,7 @@ import {
   parsePageSize,
   parseTerms,
 } from "../src/filters.mjs";
-import { exclusionPredicate } from "../src/exclusions.mjs";
+
 
 test("text normalisation folds case and diacritics", () => {
   assert.equal(normalizeText("  Rechnung   März "), "rechnung marz");
@@ -70,14 +70,13 @@ test("quoted phrases stay whole and terms are bounded", () => {
   assert.throws(() => parseTerms("one two three four five six seven eight nine"), /At most 8/);
 });
 
-test("the WHERE clause binds exclusion parameters first and never widens past them", () => {
-  const exclusions = exclusionPredicate([{ kind: "prefix", pattern: "keys/", pattern_norm: "keys/" }], "d.object_key_norm");
+test("the WHERE clause always hides excluded rows and stays parameter-safe", () => {
   const filters = parseFilters({ q: "mortgage", extensions: "pdf,docx", tagIds: "1,2", inbox: "true" });
-  const where = buildWhere(filters, { exclusions, tagIds: [1, 2, 3] });
+  const where = buildWhere(filters, { tagIds: [1, 2, 3] });
 
-  assert.match(where.sql, /^NOT \(/);
+  assert.match(where.sql, /^NOT d\.is_excluded AND /);
   assert.match(where.sql, /d\.status = \?/);
-  assert.match(where.sql, /instr\(d\.filename_norm, \?\) > 0/);
+  assert.match(where.sql, /strpos\(d\.filename_norm, \?\) > 0/);
   assert.match(where.sql, /d\.extension IN \(\?, \?\)/);
 
   const noExtension = buildWhere(parseFilters({ extensions: `pdf,${NO_EXTENSION}` }));
@@ -91,12 +90,12 @@ test("the WHERE clause binds exclusion parameters first and never widens past th
   assert.doesNotMatch(onlyNoExtension.sql, /IN \(/);
   assert.deepEqual(onlyNoExtension.params, ["catalogued"]);
   assert.match(filtersToQuery(parseFilters({ extensions: NO_EXTENSION })), /extensions=__none__/);
-  assert.match(where.sql, /instr\(d\.object_key_norm, \?\) > 0/);
+  assert.match(where.sql, /strpos\(d\.object_key_norm, \?\) > 0/);
   assert.match(where.sql, /EXISTS \(SELECT 1 FROM document_tags dt2/);
   assert.match(where.sql, /d\.reviewed_at IS NULL/);
   assert.ok(where.params.length < 100);
-  // Exclusion params come first, so a caller can prepend them verbatim.
-  assert.deepEqual(where.params.slice(0, exclusions.params.length), exclusions.params);
+  // The exclusion flag is a column predicate, so it consumes no bound values.
+  assert.equal(where.params[0], "catalogued");
 });
 
 test("status 'all' removes the status predicate", () => {
@@ -111,8 +110,10 @@ test("sorting and cursor clauses are direction-aware and null-safe", () => {
   assert.match(buildOrder("doc_date", "desc"), /d\.doc_date DESC NULLS FIRST, d\.id DESC/);
   assert.match(buildOrder("name", "asc"), /d\.filename_norm ASC NULLS LAST, d\.id ASC/);
 
-  const cursor = encodeCursor({ sort: "doc_date", direction: "desc", value: "2026-01-01", id: 7 });
-  assert.deepEqual(decodeCursor(cursor, { sort: "doc_date", direction: "desc" }), { value: "2026-01-01", id: 7 });
+  const cursor = encodeCursor({ sort: "doc_date", direction: "desc", value: "2026-01-01", id: 7, total: 42 });
+  assert.deepEqual(decodeCursor(cursor, { sort: "doc_date", direction: "desc" }), { value: "2026-01-01", id: 7, total: 42 });
+  const legacy = encodeCursor({ sort: "doc_date", direction: "desc", value: "2026-01-01", id: 7 });
+  assert.equal(decodeCursor(legacy, { sort: "doc_date", direction: "desc" }).total, null);
   assert.throws(() => decodeCursor(cursor, { sort: "name", direction: "desc" }), /does not match/);
   assert.throws(() => decodeCursor("not-base64!!", { sort: "name", direction: "asc" }), /Invalid cursor/);
   assert.equal(decodeCursor(null, { sort: "name", direction: "asc" }), null);
@@ -145,7 +146,7 @@ test("every filter kind compiles into its own clause", () => {
   });
   const where = buildWhere(filters);
   for (const fragment of [
-    /substr\(d\.object_key_norm, 1, \?\) = \?/,
+    /left\(d\.object_key_norm, \?\) = \?/,
     /d\.mime_type = \?/,
     /d\.size_bytes >= \?/,
     /d\.size_bytes <= \?/,

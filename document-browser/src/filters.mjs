@@ -7,10 +7,10 @@
 // definition can be stored in a saved search and re-run later without re-parsing
 // arbitrary input.
 //
-// Case-insensitivity note: D1 caps a LIKE/GLOB pattern at 50 bytes, and SQLite's
-// lower() only folds ASCII. Filenames are therefore normalised in JavaScript
-// (`filename_norm`, `object_key_norm`, `body_norm`) and matched with instr(),
-// which also keeps the query plan usable through the text indexes.
+// Case-insensitivity note: PostgreSQL's lower() only folds ASCII, while filenames
+// can be accented. Text is therefore normalised in JavaScript (`filename_norm`,
+// `object_key_norm`, `body_norm`) and matched with strpos(), which keeps the
+// comparison consistent across the write path, the filter and the SQL function.
 
 import { ValidationError, optionalBoolean, optionalDate, optionalId, optionalInteger, optionalTimestamp, requireString } from "./http.mjs";
 
@@ -218,17 +218,12 @@ export function parseTerms(q) {
 /**
  * Compiles filters into a WHERE clause plus ordered bound parameters.
  *
- * `exclusions.sql` is ANDed in first so a caller cannot widen past it; the
- * caller passes the same parameter list in the documented order.
+ * `NOT d.is_excluded` is always first, so no caller can widen past the exclusion
+ * policy. The flag is maintained by the write paths rather than recomputed here.
  */
-export function buildWhere(filters, { exclusions = { sql: "", params: [] }, tagIds = null } = {}) {
-  const clauses = [];
+export function buildWhere(filters, { tagIds = null } = {}) {
+  const clauses = ["NOT d.is_excluded"];
   const params = [];
-
-  if (exclusions.sql) {
-    clauses.push(exclusions.sql);
-    params.push(...exclusions.params);
-  }
 
   if (filters.status !== "all") {
     clauses.push("d.status = ?");
@@ -236,14 +231,14 @@ export function buildWhere(filters, { exclusions = { sql: "", params: [] }, tagI
   }
 
   for (const term of parseTerms(filters.q)) {
-    clauses.push("(instr(d.filename_norm, ?) > 0 OR instr(d.object_key_norm, ?) > 0 OR EXISTS (SELECT 1 FROM notes n WHERE n.document_id = d.id AND instr(n.body_norm, ?) > 0))");
+    clauses.push("(strpos(d.filename_norm, ?) > 0 OR strpos(d.object_key_norm, ?) > 0 OR EXISTS (SELECT 1 FROM notes n WHERE n.document_id = d.id AND strpos(n.body_norm, ?) > 0))");
     params.push(term, term, term);
   }
 
   if (filters.folder) {
     const folderNorm = normalizeText(`${filters.folder}/`);
     if (filters.includeSubfolders) {
-      clauses.push("substr(d.object_key_norm, 1, ?) = ?");
+      clauses.push("left(d.object_key_norm, ?) = ?");
       params.push(folderNorm.length, folderNorm);
     } else {
       // Stored folders carry their trailing slash (`School/2017/`), which is
@@ -308,7 +303,7 @@ export function buildWhere(filters, { exclusions = { sql: "", params: [] }, tagI
   }
 
   if (filters.notes) {
-    clauses.push("EXISTS (SELECT 1 FROM notes n2 WHERE n2.document_id = d.id AND instr(n2.body_norm, ?) > 0)");
+    clauses.push("EXISTS (SELECT 1 FROM notes n2 WHERE n2.document_id = d.id AND strpos(n2.body_norm, ?) > 0)");
     params.push(normalizeText(filters.notes));
   }
 
@@ -343,8 +338,8 @@ export function buildOrder(sort, direction) {
  * Encoded as JSON+base64url so it carries its own sort, direction and filter
  * generation and a cursor from another query is refused rather than misused.
  */
-export function encodeCursor({ sort, direction, value, id }) {
-  const payload = JSON.stringify({ s: sort, d: direction, v: value ?? null, i: id });
+export function encodeCursor({ sort, direction, value, id, total = null }) {
+  const payload = JSON.stringify({ s: sort, d: direction, v: value ?? null, i: id, t: Number.isInteger(total) ? total : null });
   return btoa(payload).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
@@ -360,7 +355,7 @@ export function decodeCursor(cursor, { sort, direction }) {
   if (!parsed || typeof parsed !== "object") throw new ValidationError("Invalid cursor");
   if (parsed.s !== sort || parsed.d !== direction) throw new ValidationError("Cursor does not match this sort order");
   if (!Number.isInteger(parsed.i)) throw new ValidationError("Invalid cursor");
-  return { value: parsed.v ?? null, id: parsed.i };
+  return { value: parsed.v ?? null, id: parsed.i, total: Number.isInteger(parsed.t) ? parsed.t : null };
 }
 
 /** Adds the keyset condition for the page after `cursor` to a WHERE clause. */

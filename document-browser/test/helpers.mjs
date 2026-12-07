@@ -1,90 +1,62 @@
-// Shared test fixtures: a D1-shaped wrapper over node:sqlite, an in-memory S3
-// listing, a fake Access caller and document builders.
+// Shared test fixtures: a real PostgreSQL (PGlite) behind the production `pg`
+// driver, an in-memory S3 listing, a fake Access caller and document builders.
 //
-// Nothing here touches Cloudflare, AWS or the network. node:sqlite runs the real
-// migration file, so foreign keys, unique constraints and indexes are the ones
-// the deployment will use.
+// Nothing here touches Cloudflare, AWS, Neon or the network. PGlite runs the
+// real PostgreSQL 18 engine in-process and `createPgConfig()` connects to it
+// through node-postgres, so placeholders, type parsers, transactions and error
+// codes are the same ones production uses. Each test gets its own schema, so
+// indexes, foreign keys, cascades and sequences are the real ones without paying
+// a database start-up per test.
+//
+// This suite is local verification only; `npm run test:pg` runs the same
+// behaviour against a Neon PostgreSQL 19 branch and is the cutover gate.
 
-import { DatabaseSync } from "node:sqlite";
-import { readFileSync } from "node:fs";
-import { fileURLToPath } from "node:url";
+import { PGlite } from "@electric-sql/pglite";
+import { createPgConfig } from "@electric-sql/pglite/node-postgres";
+import pg from "pg";
+
+import { createDb, toPgParams } from "../src/db.mjs";
+import { runMigrations } from "../scripts/migrate.mjs";
+
+const { Client } = pg;
 
 export const BUCKET = "064592191516-docs";
-const MIGRATION = readFileSync(fileURLToPath(new URL("../migrations/0001_init.sql", import.meta.url)), "utf8");
 
-function pageSize(raw) {
-  try {
-    return raw.prepare("SELECT page_count * page_size AS bytes FROM pragma_page_count(), pragma_page_size()").get().bytes;
-  } catch {
-    return null;
+let shared = null;
+let schemaCounter = 0;
+
+async function sharedDatabase() {
+  if (!shared) {
+    const pglite = new PGlite();
+    await pglite.waitReady;
+    const client = new Client(createPgConfig({ db: pglite }));
+    await client.connect();
+    shared = { pglite, client };
   }
+  return shared;
 }
 
-class Statement {
-  constructor(raw, sql, params = []) {
-    this.raw = raw;
-    this.sql = sql;
-    this.params = params;
-  }
+/**
+ * Creates an isolated catalogue schema and returns a `db` handle for it.
+ * Tests run sequentially within a file, so the shared session's search_path is
+ * stable for the duration of each test.
+ */
+export async function createTestDatabase({ migrate = true } = {}) {
+  const { client } = await sharedDatabase();
+  const schema = `test_${(schemaCounter += 1)}`;
+  await client.query(`CREATE SCHEMA ${schema}`);
+  await client.query(`SET search_path TO ${schema}`);
+  // The real runner, so a new migration is exercised by every test that needs a
+  // schema rather than only by the ones that read files directly.
+  if (migrate) await runMigrations(client, { log: () => {} });
 
-  bind(...params) {
-    return new Statement(this.raw, this.sql, params);
-  }
-
-  async all() {
-    const prepared = this.raw.prepare(this.sql);
-    const rows = prepared.all(...this.params);
-    return { results: rows, success: true, meta: { rows_read: rows.length, rows_written: 0, size_after: pageSize(this.raw) } };
-  }
-
-  async first() {
-    const prepared = this.raw.prepare(this.sql);
-    const row = prepared.get(...this.params);
-    return row ?? null;
-  }
-
-  async run() {
-    const prepared = this.raw.prepare(this.sql);
-    const info = prepared.run(...this.params);
-    return {
-      success: true,
-      results: [],
-      meta: {
-        changes: Number(info.changes ?? 0),
-        last_row_id: Number(info.lastInsertRowid ?? 0),
-        rows_written: Number(info.changes ?? 0),
-        size_after: pageSize(this.raw),
-      },
-    };
-  }
-}
-
-/** A minimal D1Database: prepare/bind/all/first/run/batch. */
-export function createD1(raw) {
-  return {
-    prepare(sql) {
-      return new Statement(raw, sql);
-    },
-    async batch(statements) {
-      raw.exec("BEGIN");
-      try {
-        const results = [];
-        for (const statement of statements) results.push(await statement.run());
-        raw.exec("COMMIT");
-        return results;
-      } catch (error) {
-        raw.exec("ROLLBACK");
-        throw error;
-      }
+  const db = createDb({ clientFactory: async () => client });
+  const raw = {
+    async query(sql, params = []) {
+      return client.query(toPgParams(sql), params);
     },
   };
-}
-
-export function createTestDatabase({ migrate = true } = {}) {
-  const raw = new DatabaseSync(":memory:");
-  raw.exec("PRAGMA foreign_keys = ON");
-  if (migrate) raw.exec(MIGRATION);
-  return { raw, db: createD1(raw) };
+  return { db, raw, schema };
 }
 
 export function baseEnv(overrides = {}) {
@@ -97,6 +69,9 @@ export function baseEnv(overrides = {}) {
     AWS_SECRET_ACCESS_KEY: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
     AWS_REGION: "us-east-1",
     S3_ENDPOINT: "",
+    // The connection string is never dialled in tests: the injected
+    // createDatabase returns the PGlite-backed handle instead.
+    HYPERDRIVE: { connectionString: "postgres://hyperdrive.invalid/document-browser" },
     ASSETS: {
       // Static hosting answers only real file paths; anything else is a 404 the
       // Worker turns into the single-page shell.
@@ -171,18 +146,33 @@ export function s3Object(key, { size = 1200, etag = `"${key.length}-etag"`, last
 }
 
 /** Inserts a catalog row directly, bypassing sync, for read-path tests. */
-export async function insertDocument(db, { key, bucket = BUCKET, size = 1000, etag = `"${key}-etag"`, modified = "2026-02-03T04:05:06.000Z", docDate = null, correspondentId = null, documentTypeId = null, status = "catalogued", reviewed = false, notes = null } = {}) {
+export async function insertDocument(
+  db,
+  {
+    key,
+    bucket = BUCKET,
+    size = 1000,
+    etag = `"${key}-etag"`,
+    modified = "2026-02-03T04:05:06.000Z",
+    docDate = null,
+    correspondentId = null,
+    documentTypeId = null,
+    status = "catalogued",
+    reviewed = false,
+    notes = null,
+    excluded = null,
+  } = {},
+) {
   const { folderOf, mimeFor, extensionOf } = await import("../src/normalize.mjs");
   const { normalizeText } = await import("../src/filters.mjs");
   const filename = key.split("/").pop();
-  const result = await db
-    .prepare(
-      `INSERT INTO documents (bucket, object_key, filename, filename_norm, object_key_norm, folder, mime_type, extension,
+  const row = await db.one(
+    `INSERT INTO documents (bucket, object_key, filename, filename_norm, object_key_norm, folder, mime_type, extension,
         size_bytes, etag, s3_last_modified, doc_date, correspondent_id, document_type_id, status, reviewed_at,
-        first_seen_at, last_seen_at, generation)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
-    )
-    .bind(
+        first_seen_at, last_seen_at, generation, is_excluded)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, COALESCE(?, document_key_is_excluded(?)))
+       RETURNING id`,
+    [
       bucket,
       key,
       filename,
@@ -201,21 +191,23 @@ export async function insertDocument(db, { key, bucket = BUCKET, size = 1000, et
       reviewed ? "2026-01-01T00:00:00.000Z" : null,
       "2026-01-01T00:00:00.000Z",
       "2026-01-01T00:00:00.000Z",
-    )
-    .run();
+      excluded,
+      normalizeText(key),
+    ],
+  );
 
-  const id = result.meta.last_row_id;
+  const id = row.id;
   if (notes) {
-    await db.prepare("INSERT INTO notes (document_id, body, body_norm) VALUES (?, ?, ?)").bind(id, notes, normalizeText(notes)).run();
+    await db.query("INSERT INTO notes (document_id, body, body_norm) VALUES (?, ?, ?)", [id, notes, normalizeText(notes)]);
   }
   return id;
 }
 
 export async function createTagRow(db, name, { parentId = null, color = null, description = null } = {}) {
   const { normalizeText } = await import("../src/filters.mjs");
-  const result = await db
-    .prepare("INSERT INTO tags (name, name_norm, parent_id, color, description) VALUES (?, ?, ?, ?, ?)")
-    .bind(name, normalizeText(name), parentId, color, description)
-    .run();
-  return result.meta.last_row_id;
+  const row = await db.one(
+    "INSERT INTO tags (name, name_norm, parent_id, color, description) VALUES (?, ?, ?, ?, ?) RETURNING id",
+    [name, normalizeText(name), parentId, color, description],
+  );
+  return row.id;
 }

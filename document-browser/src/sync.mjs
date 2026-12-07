@@ -1,17 +1,20 @@
-// Catalog synchronisation with the bucket.
+// Catalogue synchronisation with the bucket.
 //
 // One invocation advances exactly one ListObjectsV2 page and returns. The cursor
-// lives in D1, so a sync that spans several requests (the archive needs six)
-// resumes where it stopped, and a browser tab closing mid-sync loses nothing.
+// lives in the database, so a sync that spans many requests (the archive is 24
+// pages at 250 objects) resumes where it stopped, and closing the tab loses nothing.
 //
 // Change detection: an object is written on every pass it is seen, because the
 // generation counter is what lets a completed pass recognise rows the bucket no
-// longer contains. That is ~5.9k row writes for the whole archive against a
-// 100k/day allowance; the metadata columns themselves only change when the
-// ETag, size or last-modified value does.
+// longer contains. PostgreSQL treats that as ordinary row churn; there is no row
+// write quota to exhaust.
 //
 // Excluded keys are never inserted. Only a count of skipped objects is stored,
 // so a hidden prefix cannot be reconstructed from the catalog.
+//
+// Inserted/updated counters come from an explicit indexed count of the chunk's
+// keys before the upsert, not from PostgreSQL system columns: correctness must
+// not depend on `xmax`.
 
 import { LIST_PAGE_SIZE, SubrequestBudget } from "./s3.mjs";
 import { isExcludedKey, normalizePattern } from "./exclusions.mjs";
@@ -21,40 +24,40 @@ import { normalizeText } from "./filters.mjs";
 export const UPSERT_CHUNK = 250;
 export const MAX_SYNC_RESTARTS_PER_INVOCATION = 1;
 
-// SQLite (and therefore D1) has no `ON CONFLICT` clause on `INSERT ... SELECT`,
-// so a batch is two statements: insert the unseen keys, then refresh every row
-// in the batch. Both statements read the same JSON array, which keeps the whole
-// page at two queries per 250 objects instead of one per object.
-const INSERT_SQL = `INSERT OR IGNORE INTO documents (
+// One statement per chunk. `first_seen_at` is deliberately left alone on
+// conflict: it records when the row first entered the catalogue.
+const UPSERT_SQL = `INSERT INTO documents (
     bucket, object_key, filename, filename_norm, object_key_norm, folder,
     mime_type, extension, size_bytes, etag, s3_last_modified,
-    first_seen_at, last_seen_at, generation, status
+    first_seen_at, last_seen_at, generation, status, is_excluded
   )
-  SELECT ?, json_extract(value, '$.k'), json_extract(value, '$.f'), json_extract(value, '$.fn'),
-         json_extract(value, '$.on'), json_extract(value, '$.d'), json_extract(value, '$.m'),
-         json_extract(value, '$.x'), json_extract(value, '$.s'), json_extract(value, '$.e'),
-         json_extract(value, '$.lm'), ?, ?, ?, 'catalogued'
-  FROM json_each(?)`;
-
-const UPDATE_SQL = `UPDATE documents AS d SET
-    filename = json_extract(j.value, '$.f'),
-    filename_norm = json_extract(j.value, '$.fn'),
-    object_key_norm = json_extract(j.value, '$.on'),
-    folder = json_extract(j.value, '$.d'),
-    mime_type = json_extract(j.value, '$.m'),
-    extension = json_extract(j.value, '$.x'),
-    size_bytes = json_extract(j.value, '$.s'),
-    etag = json_extract(j.value, '$.e'),
-    s3_last_modified = json_extract(j.value, '$.lm'),
-    last_seen_at = ?,
-    generation = ?,
+  SELECT ?, v.k, v.f, v.fn, v.key_norm, v.d, v.m, v.x, v.s, v.e, v.lm,
+         ?, ?, ?, 'catalogued', document_key_is_excluded(v.key_norm)
+    FROM unnest(?::text[], ?::text[], ?::text[], ?::text[], ?::text[], ?::text[], ?::text[], ?::bigint[], ?::text[], ?::timestamptz[])
+      AS v(k, f, fn, key_norm, d, m, x, s, e, lm)
+  ON CONFLICT (bucket, object_key) DO UPDATE SET
+    filename = excluded.filename,
+    filename_norm = excluded.filename_norm,
+    object_key_norm = excluded.object_key_norm,
+    folder = excluded.folder,
+    mime_type = excluded.mime_type,
+    extension = excluded.extension,
+    size_bytes = excluded.size_bytes,
+    etag = excluded.etag,
+    s3_last_modified = excluded.s3_last_modified,
+    last_seen_at = excluded.last_seen_at,
+    generation = excluded.generation,
     status = 'catalogued',
-    updated_at = datetime('now')
-  FROM json_each(?) AS j
-  WHERE d.bucket = ? AND d.object_key = json_extract(j.value, '$.k')`;
+    is_excluded = excluded.is_excluded,
+    updated_at = now()`;
+
+function iso(value) {
+  if (value === null || value === undefined) return null;
+  return value instanceof Date ? value.toISOString() : String(value);
+}
 
 export async function loadSyncRow(db) {
-  return db.prepare("SELECT * FROM sync_state WHERE id = 1").first();
+  return db.one("SELECT * FROM sync_state WHERE id = 1");
 }
 
 export function syncView(row) {
@@ -69,18 +72,19 @@ export function syncView(row) {
     objectsUpdated: row.objects_updated,
     objectsMissing: row.objects_missing,
     pagesCompleted: row.pages_completed,
-    startedAt: row.started_at,
-    finishedAt: row.finished_at,
+    startedAt: iso(row.started_at),
+    finishedAt: iso(row.finished_at),
     error: row.error,
     databaseSizeBytes: row.db_size_bytes,
   };
 }
 
 function objectForRow(object) {
+  const filename = object.key.split("/").pop() || object.key;
   return {
     k: object.key,
-    f: object.key.split("/").pop() || object.key,
-    fn: normalizeText(object.key.split("/").pop() || object.key),
+    f: filename,
+    fn: normalizeText(filename),
     on: normalizeText(object.key),
     d: folderOf(object.key),
     m: mimeFor(object.key),
@@ -91,8 +95,12 @@ function objectForRow(object) {
   };
 }
 
-function rowsFor(objects) {
-  return objects.map((object) => objectForRow(object));
+function columnsFor(rows) {
+  const columns = { k: [], f: [], fn: [], on: [], d: [], m: [], x: [], s: [], e: [], lm: [] };
+  for (const row of rows) {
+    for (const key of Object.keys(columns)) columns[key].push(row[key]);
+  }
+  return columns;
 }
 
 function chunk(items, size) {
@@ -114,26 +122,24 @@ export async function advanceSync({ db, s3, now = () => new Date().toISOString()
 
   const startingNewPass = restart || state.status !== "running";
   const generation = startingNewPass ? state.generation + 1 : state.generation;
-  const startedAt = startingNewPass ? now() : state.started_at;
+  const startedAt = startingNewPass ? now() : iso(state.started_at);
   const cursor = startingNewPass ? null : state.cursor;
 
   if (startingNewPass) {
-    await db
-      .prepare(
-        `UPDATE sync_state SET status = 'running', cursor = NULL, generation = ?, started_at = ?,
-           finished_at = NULL, error = NULL, objects_seen = 0, objects_excluded = 0,
-           objects_inserted = 0, objects_updated = 0, objects_missing = 0, pages_completed = 0
-         WHERE id = 1`,
-      )
-      .bind(generation, startedAt)
-      .run();
+    await db.query(
+      `UPDATE sync_state SET status = 'running', cursor = NULL, generation = ?, started_at = ?,
+         finished_at = NULL, error = NULL, objects_seen = 0, objects_excluded = 0,
+         objects_inserted = 0, objects_updated = 0, objects_missing = 0, pages_completed = 0
+       WHERE id = 1`,
+      [generation, startedAt],
+    );
   }
 
   s3.budget = budget;
   const page = await s3.listPage({ continuationToken: cursor, maxKeys: LIST_PAGE_SIZE });
 
-  const rules = await db.prepare("SELECT kind, pattern, pattern_norm FROM exclusion_rules ORDER BY id").all();
-  const exclusionRules = (rules.results || []).map((rule) => ({
+  const rules = await db.many("SELECT kind, pattern, pattern_norm FROM exclusion_rules ORDER BY id");
+  const exclusionRules = rules.map((rule) => ({
     kind: rule.kind,
     pattern: rule.pattern,
     pattern_norm: rule.pattern_norm || normalizePattern(rule.kind, rule.pattern),
@@ -152,64 +158,79 @@ export async function advanceSync({ db, s3, now = () => new Date().toISOString()
   const seenAt = now();
   let inserted = 0;
   let updated = 0;
-  let databaseSizeBytes = null;
 
-  for (const batch of chunk(rowsFor(included), UPSERT_CHUNK)) {
-    const json = JSON.stringify(batch);
+  for (const batch of chunk(included.map(objectForRow), UPSERT_CHUNK)) {
+    const columns = columnsFor(batch);
 
-    // One extra indexed lookup per batch tells inserted rows from updated ones,
-    // so the status line reports what actually happened rather than a guess.
-    const existing = await db
-      .prepare("SELECT object_key FROM documents WHERE bucket = ? AND object_key IN (SELECT json_extract(value, '$.k') FROM json_each(?))")
-      .bind(page.bucket, json)
-      .all();
-    const existingCount = (existing.results || []).length;
+    // One indexed lookup per chunk keeps the inserted/updated counters honest
+    // without relying on an internal system column.
+    const existing = await db.one("SELECT COUNT(*)::int AS count FROM documents WHERE bucket = ? AND object_key = any(?::text[])", [
+      page.bucket,
+      columns.k,
+    ]);
+    const existingCount = existing?.count ?? 0;
 
-    await db.prepare(INSERT_SQL).bind(page.bucket, seenAt, seenAt, generation, json).run();
-    const result = await db.prepare(UPDATE_SQL).bind(seenAt, generation, json, page.bucket).run();
-    databaseSizeBytes = result.meta?.size_after ?? databaseSizeBytes;
+    await db.query(UPSERT_SQL, [
+      page.bucket,
+      seenAt,
+      seenAt,
+      generation,
+      columns.k,
+      columns.f,
+      columns.fn,
+      columns.on,
+      columns.d,
+      columns.m,
+      columns.x,
+      columns.s,
+      columns.e,
+      columns.lm,
+    ]);
 
     inserted += Math.max(0, batch.length - existingCount);
     updated += Math.min(batch.length, existingCount);
   }
 
   let missing = 0;
+  let databaseSizeBytes = null;
+
   if (!page.isTruncated) {
-    const result = await db
-      .prepare(
-        `UPDATE documents SET status = 'missing', updated_at = datetime('now')
-         WHERE bucket = ? AND status = 'catalogued' AND generation <> ?`,
-      )
-      .bind(page.bucket, generation)
-      .run();
-    missing = result.meta?.changes ?? 0;
-    databaseSizeBytes = result.meta?.size_after ?? databaseSizeBytes;
+    // An empty first page is treated as suspect rather than authoritative: a
+    // listing hiccup must never mark the whole catalogue missing. A pass that
+    // has seen objects (now or earlier in the same generation) may retire rows.
+    // A restart resets the counters in the database, so the stale in-memory
+    // `state` must not be used here: otherwise an empty restart would treat the
+    // previous pass's count as its own and retire the whole catalogue.
+    const seenBeforeThisPage = startingNewPass ? 0 : (state.objects_seen ?? 0);
+    const passSawObjects = seenBeforeThisPage > 0 || page.objects.length > 0;
+    if (passSawObjects) {
+      const result = await db.query(
+        `UPDATE documents SET status = 'missing', updated_at = now()
+          WHERE bucket = ? AND status = 'catalogued' AND generation <> ?`,
+        [page.bucket, generation],
+      );
+      missing = result.rowCount;
+    }
+    try {
+      const sized = await db.one("SELECT pg_database_size(current_database())::bigint AS size");
+      databaseSizeBytes = sized?.size ?? null;
+    } catch {
+      databaseSizeBytes = null;
+    }
   }
 
   const status = page.isTruncated ? "running" : "completed";
   const finishedAt = page.isTruncated ? null : now();
 
-  const stateResult = await db
-    .prepare(
-      `UPDATE sync_state SET
-         status = ?, cursor = ?, objects_seen = objects_seen + ?, objects_excluded = objects_excluded + ?,
-         objects_inserted = objects_inserted + ?, objects_updated = objects_updated + ?,
-         objects_missing = objects_missing + ?, pages_completed = pages_completed + 1,
-         finished_at = ?, db_size_bytes = COALESCE(?, db_size_bytes)
-       WHERE id = 1`,
-    )
-    .bind(
-      status,
-      page.nextToken,
-      page.objects.length,
-      excluded,
-      inserted,
-      updated,
-      missing,
-      finishedAt,
-      databaseSizeBytes,
-    )
-    .run();
+  await db.query(
+    `UPDATE sync_state SET
+       status = ?, cursor = ?, objects_seen = objects_seen + ?, objects_excluded = objects_excluded + ?,
+       objects_inserted = objects_inserted + ?, objects_updated = objects_updated + ?,
+       objects_missing = objects_missing + ?, pages_completed = pages_completed + 1,
+       finished_at = ?, db_size_bytes = COALESCE(?, db_size_bytes)
+     WHERE id = 1`,
+    [status, page.nextToken, page.objects.length, excluded, inserted, updated, missing, finishedAt, databaseSizeBytes],
+  );
 
   const row = await loadSyncRow(db);
   return {
@@ -225,7 +246,7 @@ export async function advanceSync({ db, s3, now = () => new Date().toISOString()
       nextToken: page.nextToken,
       finished: !page.isTruncated,
     },
-    databaseSizeBytes: stateResult.meta?.size_after ?? databaseSizeBytes,
+    databaseSizeBytes: databaseSizeBytes ?? row?.db_size_bytes ?? null,
   };
 }
 
@@ -235,9 +256,6 @@ export async function failSync(db, error, now = () => new Date().toISOString()) 
     /X-Amz-[A-Za-z]+=[^&\s]+/g,
     "X-Amz-<redacted>",
   );
-  await db
-    .prepare("UPDATE sync_state SET status = 'failed', error = ?, finished_at = ? WHERE id = 1")
-    .bind(reason, now())
-    .run();
+  await db.query("UPDATE sync_state SET status = 'failed', error = ?, finished_at = ? WHERE id = 1", [reason, now()]);
   return loadSyncRow(db);
 }

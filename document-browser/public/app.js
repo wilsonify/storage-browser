@@ -4,24 +4,54 @@
 // innerHTML anywhere). Every view is a thin layer over the catalog API: the
 // browser holds no document content and no credentials, and the Worker
 // authenticates each request through Cloudflare Access.
+//
+// The listing and document screens are intentionally state-free between renders:
+// the URL is the source of truth. Purely presentational URL/selection rules live
+// in ui.js so they can be unit-tested in Node.
 
 import { ApiError, api, contentUrl, downloadDocument, fetchText } from "./api.js";
-import { formatBytes, formatDate, formatTimestamp, kindLabel, kindOf, plural } from "./format.js";
+import { formatBytes, formatDate, formatTimestamp, kindLabel, kindOf, plural, typeLabel } from "./format.js";
 import { renderMarkdown } from "./markdown.js";
 import { mountPdfViewer } from "./viewer.js";
+import {
+  FILTER_FORM_KEYS,
+  MAX_BULK_SELECTION,
+  NO_EXTENSION,
+  SORT_OPTIONS,
+  applySelection,
+  describeActiveFilters,
+  filterParamsFromEntries,
+  sortParams,
+  withoutFilter,
+} from "./ui.js";
 
 const view = document.querySelector("#view");
 const navList = document.querySelector("#nav-list");
 const headerStatus = document.querySelector("#header-status");
 const bulkBar = document.querySelector("#bulk-bar");
 const toastEl = document.querySelector("#toast");
+
+// The fixed bulk bar wraps to different heights on narrow screens; toasts
+// offset themselves from its measured height so the two never overlap.
+const bulkBarObserver = typeof ResizeObserver === "function" ? new ResizeObserver(() => syncBulkHeight()) : null;
+bulkBarObserver?.observe(bulkBar);
+const toastMessage = document.querySelector("#toast-message");
+const toastClose = document.querySelector("#toast-close");
 const modalRoot = document.querySelector("#modal-root");
 const searchForm = document.querySelector("#search-form");
 const searchInput = document.querySelector("#search-input");
+const searchClear = document.querySelector("#search-clear");
+const searchKbd = document.querySelector("#search-kbd");
+const routeProgress = document.querySelector("#route-progress");
+const routeStatus = document.querySelector("#route-status");
 
-// Must match NO_EXTENSION in src/filters.mjs: the server accepts this sentinel
-// as “objects whose filename has no extension”, while "" means “any type”.
-const NO_EXTENSION = "__none__";
+const SITE_TITLE = "Document Browser";
+const FILTERS_OPEN_KEY = "document-browser:filters-open";
+const NARROW_QUERY = "(max-width: 720px)";
+
+function filtersOpenKey(narrow = window.matchMedia(NARROW_QUERY).matches) {
+  return `${FILTERS_OPEN_KEY}:${narrow ? "narrow" : "wide"}`;
+}
 
 const state = {
   taxonomy: { tags: [], correspondents: [], documentTypes: [] },
@@ -32,7 +62,13 @@ const state = {
   nextCursor: null,
   renderToken: 0,
   viewer: null,
+  lastListing: null,
+  restoreScroll: null,
+  bulkPending: false,
 };
+
+let routeTimer = null;
+let modalSequence = 0;
 
 /* ------------------------------------------------------------------- DOM ---- */
 
@@ -56,46 +92,147 @@ function el(tag, props = {}, ...children) {
   return node;
 }
 
-function toast(message, { error = false } = {}) {
-  toastEl.textContent = message;
+/**
+ * Replaces a button's label with a progress label and disables it. The idle
+ * label is remembered on the element so nested operations cannot lose it.
+ */
+function setPending(button, pendingLabel, pending) {
+  if (!button) return;
+  if (pending) {
+    if (!button.dataset.idleLabel) button.dataset.idleLabel = button.textContent;
+    button.disabled = true;
+    button.setAttribute("aria-busy", "true");
+    button.textContent = pendingLabel;
+  } else {
+    button.disabled = false;
+    button.removeAttribute("aria-busy");
+    button.textContent = button.dataset.idleLabel || pendingLabel;
+    delete button.dataset.idleLabel;
+  }
+}
+
+/* ---------------------------------------------------------------- feedback ---- */
+
+function hideToast() {
+  toastEl.hidden = true;
+}
+
+function toast(message, { error = false, duration } = {}) {
+  toastMessage.textContent = message;
   toastEl.className = error ? "toast error" : "toast";
   toastEl.hidden = false;
+  toastEl.setAttribute("role", error ? "alert" : "status");
+  toastEl.setAttribute("aria-live", error ? "assertive" : "polite");
   clearTimeout(toastEl._timer);
-  toastEl._timer = setTimeout(() => {
-    toastEl.hidden = true;
-  }, error ? 7000 : 3500);
+  toastEl._timer = setTimeout(hideToast, duration ?? (error ? 7000 : 3500));
 }
+
+toastClose.addEventListener("click", hideToast);
 
 function reportError(error) {
   const message = error instanceof ApiError || error instanceof Error ? error.message : "Something went wrong";
   toast(message, { error: true });
 }
 
+function setPageMeta(title, announcement) {
+  document.title = title ? `${title} · ${SITE_TITLE}` : SITE_TITLE;
+  if (announcement) routeStatus.textContent = announcement;
+}
+
+function applyMeta(node) {
+  const meta = node?._meta;
+  setPageMeta(meta?.title || "", meta?.announcement || meta?.title || "");
+}
+
+function skeletonView() {
+  return el(
+    "div",
+    { class: "skeleton-page", "aria-hidden": "true" },
+    el("div", { class: "skeleton-block skeleton-head" }),
+    el("div", { class: "skeleton-block skeleton-panel" }),
+    Array.from({ length: 6 }, () => el("div", { class: "skeleton-block skeleton-row" })),
+  );
+}
+
+let routeFocusActive = false;
+
+function focusRoute() {
+  // Moving focus to main is for screen-reader orientation. The huge container
+  // must not paint a focus ring on every navigation, but a real skip-link focus
+  // still should. Keep the class until the view loses focus.
+  if (!routeFocusActive) {
+    routeFocusActive = true;
+    view.classList.add("programmatic-focus");
+    view.addEventListener(
+      "blur",
+      () => {
+        routeFocusActive = false;
+        view.classList.remove("programmatic-focus");
+      },
+      { once: true },
+    );
+  }
+  view.focus({ preventScroll: true });
+}
+
+function beginRoute() {
+  routeProgress.classList.add("is-active");
+  view.setAttribute("aria-busy", "true");
+  clearTimeout(routeTimer);
+  routeTimer = setTimeout(() => {
+    if (!view.childElementCount) view.replaceChildren(skeletonView());
+    else view.classList.add("is-stale");
+  }, 150);
+}
+
+function endRoute() {
+  clearTimeout(routeTimer);
+  routeTimer = null;
+  routeProgress.classList.remove("is-active");
+  view.removeAttribute("aria-busy");
+  view.classList.remove("is-stale");
+}
+
 /* ---------------------------------------------------------------- modal ----- */
+
+function focusableIn(container) {
+  return [...container.querySelectorAll('a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])')].filter(
+    (node) => node.offsetParent !== null,
+  );
+}
 
 function openModal({ title, description, fields = [], submitLabel = "Save" }) {
   return new Promise((resolve) => {
     const previousFocus = document.activeElement;
-    const error = el("p", { class: "modal-error", hidden: true });
+    const prefix = `modal-${++modalSequence}-`;
+    const titleId = `${prefix}title`;
+    const errorId = `${prefix}error`;
+    const descriptionId = description ? `${prefix}description` : null;
+    const error = el("p", { class: "modal-error", id: errorId, role: "alert", hidden: true });
 
     const inputs = new Map();
-    const form = el("form", { class: "meta-form" });
+    const formId = `${prefix}form`;
+    // Custom validation below owns the error text and focus; native constraint
+    // validation would block submit before that code can run.
+    const form = el("form", { class: "meta-form", id: formId, novalidate: true });
 
     for (const field of fields) {
+      const id = `${prefix}${field.name}`;
       let input;
       if (field.type === "select") {
         input = el(
           "select",
-          { name: field.name },
+          { id, name: field.name },
           (field.options || []).map((option) =>
             el("option", { value: String(option.value), selected: String(option.value) === String(field.value ?? "") }, option.label),
           ),
         );
       } else if (field.type === "textarea") {
-        input = el("textarea", { name: field.name, placeholder: field.placeholder || "" });
+        input = el("textarea", { id, name: field.name, placeholder: field.placeholder || "" });
         input.value = field.value || "";
       } else {
         input = el("input", {
+          id,
           type: field.type || "text",
           name: field.name,
           value: field.value ?? "",
@@ -104,18 +241,27 @@ function openModal({ title, description, fields = [], submitLabel = "Save" }) {
         });
       }
       if (field.required) input.required = true;
+      input.addEventListener("input", () => input.removeAttribute("aria-invalid"));
       inputs.set(field.name, input);
-      form.append(el("div", { class: "field" }, el("label", { for: field.name }, field.label), input));
+      form.append(el("div", { class: "field" }, el("label", { for: id }, field.label), input));
     }
 
-    const submit = el("button", { type: "submit", class: "primary" }, submitLabel);
+    // The action row sits outside the form for layout, so bind the button to
+    // the form explicitly; otherwise clicking Save/Add never submits it.
+    const submit = el("button", { type: "submit", class: "primary", form: formId }, submitLabel);
     const cancel = el("button", { type: "button" }, "Cancel");
 
     const dialog = el(
       "div",
-      { class: "modal", role: "dialog", "aria-modal": "true", "aria-label": title },
-      el("h2", { text: title }),
-      description ? el("p", { class: "muted small" }, description) : null,
+      {
+        class: "modal",
+        role: "dialog",
+        "aria-modal": "true",
+        "aria-labelledby": titleId,
+        "aria-describedby": [descriptionId, errorId].filter(Boolean).join(" "),
+      },
+      el("h2", { id: titleId, text: title }),
+      description ? el("p", { class: "muted small", id: descriptionId }, description) : null,
       form,
       error,
       el("div", { class: "modal-actions" }, cancel, submit),
@@ -125,7 +271,7 @@ function openModal({ title, description, fields = [], submitLabel = "Save" }) {
     function close(value) {
       document.removeEventListener("keydown", onKey);
       backdrop.remove();
-      previousFocus?.focus?.();
+      if (previousFocus?.isConnected) previousFocus.focus?.();
       resolve(value);
     }
 
@@ -133,6 +279,23 @@ function openModal({ title, description, fields = [], submitLabel = "Save" }) {
       if (event.key === "Escape") {
         event.preventDefault();
         close(null);
+        return;
+      }
+      if (event.key !== "Tab") return;
+      const items = focusableIn(dialog);
+      if (!items.length) return;
+      const first = items[0];
+      const last = items[items.length - 1];
+      const active = document.activeElement;
+      if (!dialog.contains(active)) {
+        event.preventDefault();
+        first.focus();
+      } else if (event.shiftKey && active === first) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && active === last) {
+        event.preventDefault();
+        first.focus();
       }
     }
 
@@ -144,9 +307,12 @@ function openModal({ title, description, fields = [], submitLabel = "Save" }) {
       event.preventDefault();
       const values = {};
       for (const [name, input] of inputs) values[name] = input.value;
-      if (fields.some((field) => field.required && !String(values[field.name] || "").trim())) {
+      const missing = fields.filter((field) => field.required && !String(values[field.name] || "").trim());
+      if (missing.length) {
+        for (const field of missing) inputs.get(field.name)?.setAttribute("aria-invalid", "true");
         error.textContent = "Please fill in the required fields.";
         error.hidden = false;
+        inputs.get(missing[0].name)?.focus();
         return;
       }
       close(values);
@@ -184,6 +350,11 @@ function setActive(section) {
     if (link.dataset.nav === section) link.setAttribute("aria-current", "page");
     else link.removeAttribute("aria-current");
   }
+}
+
+function rememberListingOrigin() {
+  const hash = window.location.hash || "#/documents";
+  if (/^#\/(documents|inbox|folders)(\/|\?|$)/.test(hash)) state.lastListing = { hash, scrollY: window.scrollY };
 }
 
 /* ------------------------------------------------------------- taxonomy ----- */
@@ -232,17 +403,17 @@ function renderHeader() {
   foot.replaceChildren(
     el("div", null, el("strong", null, String(total)), " catalogued"),
     el("div", null, sync?.finishedAt ? `Synced ${formatTimestamp(sync.finishedAt)}` : "Not synced yet"),
-    stats.storage?.databaseSizeBytes ? el("div", null, `D1 ${formatBytes(stats.storage.databaseSizeBytes)} of 500 MB`) : null,
+    stats.storage?.databaseSizeBytes ? el("div", null, `Catalogue ${formatBytes(stats.storage.databaseSizeBytes)}`) : null,
   );
 }
 
 /* --------------------------------------------------------------- listing ---- */
 
-function extensionOptions(selected) {
+function extensionOptions(selected, id) {
   const extensions = state.stats?.documents?.byExtension || [];
   return el(
     "select",
-    { name: "extensions" },
+    { name: "extensions", id },
     el("option", { value: "" }, "Any type"),
     extensions.map((row) =>
       el(
@@ -256,29 +427,76 @@ function extensionOptions(selected) {
   );
 }
 
-function tagOptions(selected) {
+function tagOptions(selected, id) {
   return el(
     "select",
-    { name: "tagIds" },
+    { name: "tagIds", id },
     el("option", { value: "" }, "Any tag"),
     state.taxonomy.tags.map((tag) => el("option", { value: String(tag.id), selected: String(tag.id) === String(selected) }, `#${tag.name}`)),
   );
 }
 
+function normalizedRouteFilter(params, key) {
+  const value = params.get(key) || "";
+  return key === "status" && value === "catalogued" ? "" : value;
+}
+
+function formFiltersChanged(form, route) {
+  const current = filterParamsFromEntries(new FormData(form).entries());
+  return FILTER_FORM_KEYS.some((key) => (current.get(key) || "") !== normalizedRouteFilter(route.query, key));
+}
+
+function clearFilters(route) {
+  const next = new URLSearchParams();
+  const sort = route.query.get("sort");
+  const direction = route.query.get("direction");
+  if (sort) next.set("sort", sort);
+  if (direction) next.set("direction", direction);
+  navigate(route.path, next);
+}
+
+function removeFilter(route, chip) {
+  navigate(route.path, withoutFilter(route.query, chip.key));
+}
+
+function activeFiltersRow(route) {
+  const filters = describeActiveFilters(route.query, state.taxonomy);
+  if (!filters.length) return null;
+  return el(
+    "div",
+    { class: "active-filters", role: "group", "aria-label": `${filters.length} active filter${filters.length === 1 ? "" : "s"}` },
+    filters.map((chip) =>
+      el(
+        "span",
+        { class: "filter-chip" },
+        el("span", { class: "filter-chip-label" }, chip.label),
+        el("span", { class: "filter-chip-value" }, chip.value),
+        el("button", { type: "button", "aria-label": `Remove filter: ${chip.label} ${chip.value}`, onclick: () => removeFilter(route, chip) }, "×"),
+      ),
+    ),
+    el("button", { type: "button", class: "ghost small clear-filters", onclick: () => clearFilters(route) }, "Clear all"),
+  );
+}
+
 function filterPanel(route, { reminder } = {}) {
   const params = route.query;
-  const form = el("form", { class: "filters", role: "search" });
+  const form = el("form", { class: "filters", role: "search", "aria-label": "Filter documents" });
 
-  const qField = el("div", { class: "field" }, el("label", { for: "f-q" }, "Text"), el("input", { id: "f-q", name: "q", type: "search", value: params.get("q") || "", placeholder: "filename, path, notes" }));
-  const extField = el("div", { class: "field" }, el("span", { class: "label" }, "File type"), extensionOptions(params.get("extensions") || ""));
-  const tagField = el("div", { class: "field" }, el("span", { class: "label" }, "Tag"), tagOptions(params.get("tagIds") || ""));
+  const qField = el(
+    "div",
+    { class: "field" },
+    el("label", { for: "f-q" }, "Text"),
+    el("input", { id: "f-q", name: "q", type: "search", value: params.get("q") || "", placeholder: "filename, path, notes" }),
+  );
+  const extField = el("div", { class: "field" }, el("label", { for: "f-ext" }, "File type"), extensionOptions(params.get("extensions") || "", "f-ext"));
+  const tagField = el("div", { class: "field" }, el("label", { for: "f-tag" }, "Tag"), tagOptions(params.get("tagIds") || "", "f-tag"));
   const correspondentField = el(
     "div",
     { class: "field" },
-    el("span", { class: "label" }, "Correspondent"),
+    el("label", { for: "f-correspondent" }, "Correspondent"),
     el(
       "select",
-      { name: "correspondentId" },
+      { name: "correspondentId", id: "f-correspondent" },
       el("option", { value: "" }, "Any"),
       state.taxonomy.correspondents.map((row) => el("option", { value: String(row.id), selected: String(row.id) === params.get("correspondentId") }, row.name)),
     ),
@@ -286,10 +504,10 @@ function filterPanel(route, { reminder } = {}) {
   const typeField = el(
     "div",
     { class: "field" },
-    el("span", { class: "label" }, "Document type"),
+    el("label", { for: "f-type" }, "Document type"),
     el(
       "select",
-      { name: "documentTypeId" },
+      { name: "documentTypeId", id: "f-type" },
       el("option", { value: "" }, "Any"),
       state.taxonomy.documentTypes.map((row) => el("option", { value: String(row.id), selected: String(row.id) === params.get("documentTypeId") }, row.name)),
     ),
@@ -304,42 +522,21 @@ function filterPanel(route, { reminder } = {}) {
     "div",
     { class: "field" },
     el("label", { for: "f-size" }, "Min size (KB)"),
-    el("input", { id: "f-size", name: "minSizeKb", type: "number", min: "0", value: params.get("minSize") ? String(Math.round(Number(params.get("minSize")) / 1024)) : "" }),
-  );
-  const sortField = el(
-    "div",
-    { class: "field" },
-    el("span", { class: "label" }, "Sort"),
-    el(
-      "select",
-      { name: "sort" },
-      [
-        ["path", "Path"],
-        ["name", "Filename"],
-        ["size", "Size"],
-        ["modified", "S3 modified"],
-        ["doc_date", "Document date"],
-        ["added", "Date added"],
-      ].map(([value, label]) => el("option", { value, selected: (params.get("sort") || "path") === value }, label)),
-    ),
-  );
-  const directionField = el(
-    "div",
-    { class: "field" },
-    el("span", { class: "label" }, "Order"),
-    el(
-      "select",
-      { name: "direction" },
-      ["asc", "desc"].map((value) => el("option", { value, selected: (params.get("direction") || "asc") === value }, value === "asc" ? "Ascending" : "Descending")),
-    ),
+    el("input", {
+      id: "f-size",
+      name: "minSizeKb",
+      type: "number",
+      min: "0",
+      value: params.get("minSize") ? String(Math.round(Number(params.get("minSize")) / 1024)) : "",
+    }),
   );
   const statusField = el(
     "div",
     { class: "field" },
-    el("span", { class: "label" }, "Catalog state"),
+    el("label", { for: "f-status" }, "Catalog state"),
     el(
       "select",
-      { name: "status" },
+      { name: "status", id: "f-status" },
       [
         ["catalogued", "In the bucket"],
         ["missing", "Missing from the bucket"],
@@ -350,9 +547,9 @@ function filterPanel(route, { reminder } = {}) {
 
   const apply = el("button", { type: "submit", class: "primary" }, "Apply filters");
   const clear = el("button", { type: "button" }, "Clear");
-  clear.addEventListener("click", () => {
-    navigate(route.path);
-  });
+  clear.addEventListener("click", () => clearFilters(route));
+
+  const dirty = el("span", { class: "filter-dirty", role: "status", hidden: true }, "Filters changed — apply to update the results.");
 
   const save = el("button", { type: "button" }, "Save search");
   save.addEventListener("click", async () => {
@@ -373,26 +570,100 @@ function filterPanel(route, { reminder } = {}) {
     }
   });
 
-  form.append(qField, extField, tagField, correspondentField, typeField, dateField, sizeField, sortField, directionField, statusField);
-  form.append(el("div", { class: "filter-actions", style: "grid-column: 1 / -1" }, apply, clear, save));
+  function updateDirty() {
+    const changed = formFiltersChanged(form, route);
+    dirty.hidden = !changed;
+    apply.classList.toggle("attention", changed);
+  }
 
+  form.append(qField, extField, tagField, correspondentField, typeField, dateField, sizeField, statusField);
+  form.append(el("div", { class: "filter-actions" }, apply, clear, save, dirty));
+
+  form.addEventListener("input", updateDirty);
+  form.addEventListener("change", updateDirty);
   form.addEventListener("submit", (event) => {
     event.preventDefault();
-    const data = new FormData(form);
-    const next = new URLSearchParams();
-    for (const [key, raw] of data) {
-      const value = String(raw).trim();
-      if (!value) continue;
-      if (key === "minSizeKb") {
-        next.set("minSize", String(Math.max(0, Number(value)) * 1024));
-        continue;
+    // On a narrow screen, applying filters should reveal the results rather
+    // than leave the form open over them; the chips above the results are the
+    // persistent summary of what is active.
+    if (window.matchMedia(NARROW_QUERY).matches) {
+      try {
+        window.sessionStorage.setItem(filtersOpenKey(true), "false");
+      } catch {
+        /* session storage is optional */
       }
-      next.set(key, value);
     }
+    // Preserve filters the form does not own (folder, MIME, notes, S3 dates)
+    // instead of silently dropping them when the form is applied.
+    const next = new URLSearchParams(route.query);
+    for (const key of FILTER_FORM_KEYS) next.delete(key);
+    for (const [key, value] of filterParamsFromEntries(new FormData(form).entries())) next.set(key, value);
+    next.delete("cursor");
     navigate(route.path, next);
   });
 
-  return el("div", { class: "panel" }, reminder ? el("p", { class: "notice" }, reminder) : null, form);
+  const active = describeActiveFilters(params, state.taxonomy);
+  const narrow = window.matchMedia(NARROW_QUERY).matches;
+  let stored = null;
+  try {
+    stored = window.sessionStorage.getItem(filtersOpenKey(narrow));
+  } catch {
+    stored = null;
+  }
+  // Wide screens keep active filters visible; narrow screens start with the
+  // results and rely on the summary badge and chips. An explicit session
+  // choice wins on narrow screens.
+  const open = !narrow && active.length > 0 ? true : stored === null ? !narrow : stored === "true";
+
+  const details = el(
+    "details",
+    { class: "panel filter-panel", open },
+    el(
+      "summary",
+      { class: "filter-summary" },
+      el("span", { class: "filter-summary-title" }, "Filters"),
+      active.length ? el("span", { class: "badge accent" }, String(active.length)) : null,
+      el("span", { class: "filter-summary-hint" }, active.length ? "Active — refine the catalog" : "Narrow the catalog"),
+    ),
+    reminder ? el("p", { class: "notice" }, reminder) : null,
+    form,
+  );
+  // Persist only a user-driven summary click. The initial/forced open state
+  // must not overwrite a collapsed preference for the session.
+  details.querySelector("summary").addEventListener("click", () => {
+    setTimeout(() => {
+      try {
+        window.sessionStorage.setItem(filtersOpenKey(), details.open ? "true" : "false");
+      } catch {
+        /* session storage is optional */
+      }
+    }, 0);
+  });
+
+  return details;
+}
+
+function sortHeader(column, label, { sort, direction, onSort }) {
+  const active = sort === column;
+  const ariaSort = active ? (direction === "asc" ? "ascending" : "descending") : "none";
+  const content = onSort
+    ? el(
+        "button",
+        {
+          type: "button",
+          class: "sort-button",
+          onclick: () => onSort(column),
+          "aria-label": `Sort by ${label}${active ? `, currently ${ariaSort}` : ""}`,
+        },
+        label,
+        el("span", { class: `sort-arrow${active ? "" : " muted"}`, "aria-hidden": "true" }, active ? (direction === "asc" ? "↑" : "↓") : "↕"),
+      )
+    : label;
+  return el("th", { scope: "col", role: "columnheader", "aria-sort": onSort ? ariaSort : null }, content);
+}
+
+function labeledCell(label, content, props = {}) {
+  return el("td", { ...props, role: "cell" }, el("span", { class: "cell-label" }, label), content);
 }
 
 function typePill(document) {
@@ -400,55 +671,31 @@ function typePill(document) {
   return el("span", { class: `type-pill kind-${kind}` }, document.extension ? document.extension.slice(0, 5) : kindLabel(kind).slice(0, 4));
 }
 
-function tagChips(tags, { removable = false, onRemove = null } = {}) {
-  if (!tags || !tags.length) return el("span", { class: "muted small" }, "—");
-  return el(
-    "span",
-    null,
-    tags.map((tag) =>
-      el(
-        "span",
-        { class: "chip", title: tag.description || tag.name },
-        el("span", { class: "dot", style: tag.color ? `background:${tag.color}` : "" }),
-        tag.name,
-        removable
-          ? el(
-              "button",
-              {
-                type: "button",
-                "aria-label": `Remove tag ${tag.name}`,
-                onclick: () => onRemove?.(tag),
-              },
-              "×",
-            )
-          : null,
-      ),
-    ),
-  );
-}
-
 function documentRow(document, { selectable = true } = {}) {
   const kind = kindOf(document.extension, document.mimeType);
-  const row = el("tr", { dataset: { id: String(document.id) } });
+  const row = el("tr", { dataset: { id: String(document.id) }, role: "row" });
   if (state.selection.has(document.id)) row.classList.add("is-selected");
 
   if (selectable) {
     const checkbox = el("input", { type: "checkbox", "aria-label": `Select ${document.filename}` });
     checkbox.checked = state.selection.has(document.id);
     checkbox.addEventListener("change", () => {
-      if (checkbox.checked) state.selection.add(document.id);
-      else state.selection.delete(document.id);
+      const accepted = toggleSelection(document.id, checkbox.checked);
+      if (!accepted) checkbox.checked = false;
       row.classList.toggle("is-selected", checkbox.checked);
       updateBulkBar();
+      syncSelectionControls();
     });
-    row.append(el("td", { style: "width:32px" }, checkbox));
+    // A wrapping label makes the whole 28 px target clickable, not just the
+    // browser's small default checkbox glyph.
+    row.append(el("td", { class: "select-cell", role: "cell" }, el("label", { class: "checkbox-target" }, checkbox)));
   }
 
   const folderPath = document.folder || "";
   row.append(
     el(
       "td",
-      null,
+      { role: "cell" },
       el(
         "div",
         { class: "doc-name" },
@@ -456,7 +703,7 @@ function documentRow(document, { selectable = true } = {}) {
         el(
           "div",
           { style: "min-width:0" },
-          el("a", { href: `#/doc/${document.id}` }, document.filename),
+          el("a", { href: `#/doc/${document.id}`, onclick: rememberListingOrigin }, document.filename),
           el(
             "span",
             { class: "doc-sub" },
@@ -467,44 +714,185 @@ function documentRow(document, { selectable = true } = {}) {
         ),
       ),
     ),
-    el("td", { dataset: { label: "Size" }, class: "small" }, formatBytes(document.size)),
-    el("td", { dataset: { label: "Type" }, class: "small" }, document.mimeType),
-    el("td", { dataset: { label: "Modified" }, class: "small" }, formatDate(document.s3LastModified)),
-    el("td", { dataset: { label: "Doc date" }, class: "small" }, document.documentDate || "—"),
-    el(
-      "td",
-      { dataset: { label: "Tags" } },
-      tagChips(document.tags),
-      document.correspondentName ? el("span", { class: "chip" }, document.correspondentName) : null,
+    labeledCell("Size", formatBytes(document.size), { class: "small" }),
+    labeledCell("Type", typeLabel(document.extension, document.mimeType), { class: "small", title: document.mimeType }),
+    labeledCell("Modified", formatDate(document.s3LastModified), { class: "small" }),
+    labeledCell("Doc date", document.documentDate || "—", { class: "small" }),
+    labeledCell(
+      "Labels",
+      el(
+        "span",
+        null,
+        tagChips(document.tags),
+        document.correspondentName ? el("span", { class: "chip" }, document.correspondentName) : null,
+      ),
     ),
   );
 
   return row;
 }
 
-function documentTable(documents, { selectable = true } = {}) {
-  const body = el("tbody");
+function documentTable(documents, { selectable = true, sortable = false, sort = "path", direction = "asc", onSort = null } = {}) {
+  const body = el("tbody", { role: "rowgroup" });
   for (const document of documents) body.append(documentRow(document, { selectable }));
 
   return el(
     "table",
-    { class: "doc-table" },
+    { class: "doc-table", role: "table", "aria-label": "Catalogued documents" },
+    el("caption", { class: "visually-hidden" }, "Documents in the catalog"),
     el(
       "thead",
-      null,
+      { role: "rowgroup" },
       el(
         "tr",
-        null,
-        selectable ? el("th", { scope: "col" }, el("span", { class: "visually-hidden" }, "Select")) : null,
-        el("th", { scope: "col" }, "Document"),
-        el("th", { scope: "col" }, "Size"),
-        el("th", { scope: "col" }, "Type"),
-        el("th", { scope: "col" }, "S3 modified"),
-        el("th", { scope: "col" }, "Doc date"),
-        el("th", { scope: "col" }, "Labels"),
+        { role: "row" },
+        selectable ? el("th", { scope: "col", role: "columnheader" }, el("span", { class: "visually-hidden" }, "Select")) : null,
+        sortHeader("name", "Document", { sort, direction, onSort: sortable ? onSort : null }),
+        sortHeader("size", "Size", { sort, direction, onSort: sortable ? onSort : null }),
+        el("th", { scope: "col", role: "columnheader" }, "Type"),
+        sortHeader("modified", "S3 modified", { sort, direction, onSort: sortable ? onSort : null }),
+        sortHeader("doc_date", "Doc date", { sort, direction, onSort: sortable ? onSort : null }),
+        el("th", { scope: "col", role: "columnheader" }, "Labels"),
       ),
     ),
     body,
+  );
+}
+
+function toggleSelection(id, checked) {
+  if (state.bulkPending) return !checked;
+  const result = applySelection(state.selection, id, checked);
+  if (result.capped) {
+    toast(`Bulk actions cover up to ${MAX_BULK_SELECTION} documents at a time.`);
+    return false;
+  }
+  state.selection = result.selection;
+  return true;
+}
+
+function syncSelectionControls() {
+  const ids = [...state.rows.keys()];
+  const shownSelected = ids.filter((id) => state.selection.has(id)).length;
+  for (const box of view.querySelectorAll(".select-shown")) {
+    box.checked = ids.length > 0 && shownSelected === ids.length;
+    box.indeterminate = shownSelected > 0 && shownSelected < ids.length;
+    box.disabled = ids.length === 0 || state.bulkPending;
+  }
+  for (const node of view.querySelectorAll(".selection-count")) {
+    node.textContent = ids.length ? `${state.selection.size} of ${ids.length} shown selected` : "";
+  }
+  document.body.classList.toggle("has-bulk", state.selection.size > 0);
+}
+
+function selectShownControl() {
+  const box = el("input", { type: "checkbox", class: "select-shown", "aria-label": "Select all shown documents" });
+  box.addEventListener("change", () => {
+    if (state.bulkPending) {
+      box.checked = false;
+      return;
+    }
+    if (box.checked) {
+      let capped = false;
+      for (const id of state.rows.keys()) {
+        if (state.selection.has(id)) continue;
+        if (state.selection.size >= MAX_BULK_SELECTION) {
+          capped = true;
+          break;
+        }
+        state.selection.add(id);
+      }
+      if (capped) toast(`Selected ${MAX_BULK_SELECTION} documents; bulk actions cover up to ${MAX_BULK_SELECTION} at a time.`);
+    } else {
+      state.selection.clear();
+    }
+    for (const row of view.querySelectorAll(".doc-table tbody tr")) {
+      const checkbox = row.querySelector("input[type=checkbox]");
+      if (!checkbox) continue;
+      checkbox.checked = state.selection.has(Number(row.dataset.id));
+      row.classList.toggle("is-selected", checkbox.checked);
+    }
+    updateBulkBar();
+    syncSelectionControls();
+  });
+  return el("label", { class: "select-shown-label" }, el("span", { class: "checkbox-target" }, box), "Select shown");
+}
+
+function sortControl(route, sort, direction) {
+  const select = el(
+    "select",
+    {
+      class: "sort-select",
+      "aria-label": "Sort by",
+      onchange: (event) => {
+        const next = new URLSearchParams(route.query);
+        next.set("sort", event.target.value);
+        next.set("direction", direction);
+        next.delete("cursor");
+        navigate(route.path, next);
+      },
+    },
+    SORT_OPTIONS.map((option) => el("option", { value: option.value, selected: option.value === sort }, option.label)),
+  );
+  const toggle = el(
+    "button",
+    {
+      type: "button",
+      class: "small",
+      // The visible state is the accessible name; the tooltip names the action.
+      title: direction === "asc" ? "Reverse to descending" : "Reverse to ascending",
+      onclick: () => {
+        const next = new URLSearchParams(route.query);
+        next.set("sort", sort);
+        next.set("direction", direction === "asc" ? "desc" : "asc");
+        next.delete("cursor");
+        navigate(route.path, next);
+      },
+    },
+    direction === "asc" ? "Ascending ↑" : "Descending ↓",
+  );
+  return el("div", { class: "sort-control" }, el("span", { class: "small muted" }, "Sort"), select, toggle);
+}
+
+function resultBar(route, { total, sort, direction, sortable = true } = {}) {
+  return el(
+    "div",
+    { class: "result-bar" },
+    el(
+      "div",
+      { class: "result-summary" },
+      selectShownControl(),
+      el("span", { class: "result-count" }, `${plural(state.rows.size, "document")} shown of ${total} matching`),
+      el("span", { class: "selection-count small muted", role: "status", "aria-live": "polite" }),
+    ),
+    sortable ? sortControl(route, sort, direction) : null,
+  );
+}
+
+function emptyListingState(route, { inbox, filters }) {
+  if (filters.length) {
+    return el(
+      "div",
+      { class: "empty" },
+      el("h2", null, "No documents match these filters"),
+      el("p", null, "Remove a filter or clear them all to see the catalog again."),
+      el("div", { class: "empty-actions" }, el("button", { type: "button", class: "primary", onclick: () => clearFilters(route) }, "Clear filters")),
+    );
+  }
+  if (inbox) {
+    return el(
+      "div",
+      { class: "empty" },
+      el("h2", null, "Inbox zero"),
+      el("p", null, "Every catalogued document has been reviewed and given a tag, correspondent or document type."),
+      el("div", { class: "empty-actions" }, el("a", { class: "button", href: "#/documents" }, "Browse all documents")),
+    );
+  }
+  return el(
+    "div",
+    { class: "empty" },
+    el("h2", null, "The catalog is empty"),
+    el("p", null, "Open Settings and run a sync to read the bucket into the catalog."),
+    el("div", { class: "empty-actions" }, el("a", { class: "button primary", href: "#/settings" }, "Open Settings")),
   );
 }
 
@@ -523,9 +911,19 @@ async function buildListing(route, { inbox = false } = {}) {
   state.rows = new Map(data.documents.map((document) => [document.id, document]));
   state.selection = new Set();
   state.nextCursor = data.nextCursor;
-  updateBulkBar();
+
+  const heading = inbox ? "Inbox" : "All documents";
+  const q = route.query.get("q") || "";
+  const sort = data.sort || params.get("sort") || "path";
+  const direction = data.direction || (sort === "name" || sort === "path" ? "asc" : "desc");
+  const filters = describeActiveFilters(route.query, state.taxonomy);
 
   const container = el("div");
+  container._meta = {
+    title: heading,
+    announcement: `${heading}${q ? `, search “${q}”` : ""}. ${plural(data.total, "match", "matches")}.`,
+  };
+
   container.append(
     el(
       "div",
@@ -533,7 +931,7 @@ async function buildListing(route, { inbox = false } = {}) {
       el(
         "div",
         null,
-        el("h1", { text: inbox ? "Inbox" : "All documents" }),
+        el("h1", null, heading),
         el(
           "p",
           null,
@@ -549,44 +947,51 @@ async function buildListing(route, { inbox = false } = {}) {
     }),
   );
 
+  const chips = activeFiltersRow(route);
+  if (chips) container.append(chips);
+
   if (!data.documents.length) {
-    container.append(el("div", { class: "empty" }, el("h2", null, "No documents match"), el("p", null, "Try removing a filter or search for a shorter phrase.")));
+    container.append(emptyListingState(route, { inbox, filters }));
     return container;
   }
 
-  const table = documentTable(data.documents);
+  const table = documentTable(data.documents, {
+    sort,
+    direction,
+    sortable: true,
+    onSort: (column) => navigate(route.path, sortParams(route.query, column, sort, direction)),
+  });
   const tableBody = table.querySelector("tbody");
-  container.append(
-    el("div", { class: "result-bar" }, el("span", null, `${plural(data.documents.length, "document")} shown of ${data.total} matching`)),
-    table,
-  );
+  container.append(resultBar(route, { total: data.total, sort, direction }), table);
 
   if (data.nextCursor) {
+    let cursor = data.nextCursor;
     const loadMore = el("button", { type: "button" }, "Load more");
+    const moreWrap = el("div", { class: "load-more" }, loadMore);
     loadMore.addEventListener("click", async () => {
-      loadMore.disabled = true;
+      if (loadMore.disabled) return;
+      setPending(loadMore, "Loading…", true);
       try {
         const nextParams = new URLSearchParams(params);
-        nextParams.set("cursor", data.nextCursor);
+        nextParams.set("cursor", cursor);
         const next = await api(endpoint, { query: queryObject(nextParams) });
         for (const document of next.documents) {
           state.rows.set(document.id, document);
           tableBody.append(documentRow(document));
         }
-        state.nextCursor = next.nextCursor;
-        data.nextCursor = next.nextCursor;
-        loadMore.remove();
-        if (next.nextCursor) {
-          const another = el("button", { type: "button" }, "Load more");
-          another.addEventListener("click", () => loadMore.click());
-          container.querySelector(".load-more").append(another);
-        }
+        cursor = next.nextCursor;
+        state.nextCursor = cursor;
+        const countNode = container.querySelector(".result-count");
+        if (countNode) countNode.textContent = `${plural(state.rows.size, "document")} shown of ${data.total} matching`;
+        syncSelectionControls();
+        if (!cursor) moreWrap.remove();
+        else setPending(loadMore, "Load more", false);
       } catch (error) {
-        loadMore.disabled = false;
+        setPending(loadMore, "Load more", false);
         reportError(error);
       }
     });
-    container.append(el("div", { class: "load-more" }, loadMore));
+    container.append(moreWrap);
   }
 
   return container;
@@ -617,16 +1022,24 @@ async function buildFolders(route) {
     api("/api/documents", { query: { folder, includeSubfolders: includeSubfolders ? "true" : "", limit: "50", sort: "name" } }),
   ]);
 
-  const container = el(
-    "div",
-    null,
+  state.rows = new Map(documents.documents.map((document) => [document.id, document]));
+  state.selection = new Set();
+
+  const title = folder ? folder.split("/").filter(Boolean).pop() : "Folders";
+  const container = el("div");
+  container._meta = {
+    title,
+    announcement: `${title}. ${plural(folderData.fileCount, "file")} directly here. ${plural(folderData.folders.length, "subfolder")}.`,
+  };
+
+  container.append(
     el(
       "div",
       { class: "page-head" },
       el(
         "div",
         null,
-        el("h1", null, folder ? folder.split("/").filter(Boolean).pop() : "Folders"),
+        el("h1", null, title),
         el("p", null, "The bucket's own prefix structure, read from the catalog. Tags never change a path."),
       ),
       el("span", { class: "badge" }, plural(folderData.totalCount, "object")),
@@ -655,33 +1068,42 @@ async function buildFolders(route) {
     el(
       "div",
       { class: "result-bar" },
-      el("span", null, `${plural(folderData.fileCount, "file")} directly here`),
+      el(
+        "div",
+        { class: "result-summary" },
+        selectShownControl(),
+        el("span", { class: "result-count" }, `${plural(documents.documents.length, "file")} shown${includeSubfolders ? " including subfolders" : ""}`),
+        el("span", { class: "selection-count small muted", role: "status", "aria-live": "polite" }),
+      ),
       el(
         "label",
         { class: "small muted" },
-        el(
-          "input",
-          {
-            type: "checkbox",
-            checked: includeSubfolders,
-            onchange: (event) => {
-              const next = new URLSearchParams(route.query);
-              if (event.target.checked) next.set("includeSubfolders", "true");
-              else next.delete("includeSubfolders");
-              navigate("/folders", next);
-            },
+        el("input", {
+          type: "checkbox",
+          checked: includeSubfolders,
+          onchange: (event) => {
+            const next = new URLSearchParams(route.query);
+            if (event.target.checked) next.set("includeSubfolders", "true");
+            else next.delete("includeSubfolders");
+            navigate("/folders", next);
           },
-        ),
+        }),
         " include subfolders",
       ),
     ),
   );
 
   if (!documents.documents.length) {
-    container.append(el("div", { class: "empty" }, el("h2", null, folderData.folders.length ? "No files directly in this folder" : "This folder is empty"), el("p", null, "Choose a subfolder above.")));
+    container.append(
+      el(
+        "div",
+        { class: "empty" },
+        el("h2", null, folderData.folders.length ? "No files directly in this folder" : "This folder is empty"),
+        el("p", null, folderData.folders.length ? "Choose a subfolder above, or include subfolders." : "Nothing has been catalogued under this prefix."),
+      ),
+    );
   } else {
-    state.rows = new Map(documents.documents.map((document) => [document.id, document]));
-    container.append(documentTable(documents.documents));
+    container.append(documentTable(documents.documents, { sortable: false }));
   }
 
   return container;
@@ -690,87 +1112,131 @@ async function buildFolders(route) {
 /* -------------------------------------------------------------- document ---- */
 
 function selectWithNew(name, label, options, value, onChange, onNew) {
-  const select = el(
-    "select",
-    {
-      name,
-      onchange: (event) => onChange(event.target.value === "" ? null : Number(event.target.value)),
-    },
-    el("option", { value: "" }, `No ${label.toLowerCase()}`),
-    options.map((option) => el("option", { value: String(option.id), selected: Number(value) === option.id }, option.name)),
-  );
-  const add = el("button", { type: "button", class: "small", title: `New ${label.toLowerCase()}` }, "+");
-  add.addEventListener("click", onNew);
+  const select = el("select", {
+    name,
+    "aria-label": label,
+    onchange: (event) => onChange(event.target.value === "" ? null : Number(event.target.value), event.target),
+  });
+  for (const option of options) {
+    select.append(el("option", { value: String(option.id), selected: Number(value) === option.id }, option.name));
+  }
+  select.prepend(el("option", { value: "", selected: value === null || value === undefined }, `No ${label.toLowerCase()}`));
+  const add = el("button", { type: "button", class: "small", title: `New ${label.toLowerCase()}`, "aria-label": `New ${label.toLowerCase()}` }, "+");
+  add.addEventListener("click", () => onNew(select));
   return el("div", { class: "row" }, select, add);
 }
 
 async function buildDocument(route) {
   setActive("documents");
   const id = route.segments[1];
-  const [{ document }, taxonomy] = await Promise.all([api(`/api/documents/${encodeURIComponent(id)}`), ensureTaxonomy()]);
+  const [{ document: doc }, taxonomy] = await Promise.all([api(`/api/documents/${encodeURIComponent(id)}`), ensureTaxonomy()]);
 
-  const kind = kindOf(document.extension, document.mimeType);
+  const kind = kindOf(doc.extension, doc.mimeType);
   const viewerHost = el("div", { class: "viewer" });
+  const container = el("div");
+  container._meta = {
+    title: doc.filename,
+    announcement: `${doc.filename}. ${kindLabel(kind)} document, ${formatBytes(doc.size)}.`,
+  };
 
-  async function save(patch) {
+  const saveStatus = el("p", { class: "save-status", role: "status", "aria-live": "polite" });
+  let saveToken = 0;
+  function paintSave(tone, text) {
+    saveStatus.className = `save-status ${tone}`;
+    saveStatus.textContent = text;
+  }
+  async function save(patch, onFailure) {
+    const token = ++saveToken;
+    paintSave("saving", "Saving…");
     try {
-      const { document: updated } = await api(`/api/documents/${document.id}`, { method: "PATCH", body: patch });
-      Object.assign(document, updated);
+      const { document: updated } = await api(`/api/documents/${doc.id}`, { method: "PATCH", body: patch });
+      Object.assign(doc, updated);
+      if (token === saveToken) paintSave("saved", "Saved");
       toast("Saved.");
       void refreshStats();
-      return updated;
+      return true;
     } catch (error) {
+      if (token === saveToken) paintSave("error", "Could not save");
       reportError(error);
-      throw error;
+      onFailure?.(error);
+      return false;
     }
   }
 
   const tagsHost = el("div", { class: "tag-editor" });
-  const tagInput = el("input", { type: "text", placeholder: "Add a tag…", list: "tag-options", "aria-label": "Add a tag" });
-  const tagList = el(
-    "datalist",
-    { id: "tag-options" },
-    taxonomy.tags.map((tag) => el("option", { value: tag.name })),
-  );
-  const addTag = el("button", { type: "button", class: "small" }, "Add");
-  addTag.addEventListener("click", async () => {
+  const tagInput = el("input", {
+    type: "text",
+    placeholder: "Add a tag…",
+    list: "tag-options",
+    "aria-label": "Add a tag",
+    onkeydown: (event) => {
+      if (event.key !== "Enter") return;
+      event.preventDefault();
+      void commitTag();
+    },
+  });
+  const tagList = el("datalist", { id: "tag-options" });
+  function updateTagOptions() {
+    tagList.replaceChildren(...taxonomy.tags.map((tag) => el("option", { value: tag.name })));
+  }
+  updateTagOptions();
+  const addTag = el("button", { type: "button", class: "small", "aria-label": "Add tag" }, "Add");
+  let tagPending = false;
+
+  async function commitTag() {
+    if (tagPending) return;
     const name = tagInput.value.trim();
     if (!name) return;
     let tag = taxonomy.tags.find((candidate) => candidate.name.toLowerCase() === name.toLowerCase());
+    tagPending = true;
+    setPending(addTag, "Adding…", true);
+    tagInput.disabled = true;
     try {
       if (!tag) {
         const created = await api("/api/tags", { method: "POST", body: { name } });
         tag = created.tag;
-        await ensureTaxonomy(true);
+        Object.assign(taxonomy, await ensureTaxonomy(true));
+        updateTagOptions();
       }
-      const tagIds = [...new Set([...document.tags.map((existing) => existing.id), tag.id])];
-      await api(`/api/documents/${document.id}/tags`, { method: "PUT", body: { tagIds } });
-      document.tags = document.tags.some((existing) => existing.id === tag.id)
-        ? document.tags
-        : [...document.tags, { id: tag.id, name: tag.name, color: tag.color }];
+      if (doc.tags.some((existing) => existing.id === tag.id)) {
+        tagInput.value = "";
+        toast(`Already tagged “${tag.name}”.`);
+        return;
+      }
+      const tagIds = [...new Set([...doc.tags.map((existing) => existing.id), tag.id])];
+      await api(`/api/documents/${doc.id}/tags`, { method: "PUT", body: { tagIds } });
+      doc.tags = [...doc.tags, { id: tag.id, name: tag.name, color: tag.color }];
       tagInput.value = "";
       renderTags();
       void refreshStats();
+      toast(`Tagged “${tag.name}”.`);
     } catch (error) {
       reportError(error);
+    } finally {
+      tagPending = false;
+      setPending(addTag, "Add", false);
+      tagInput.disabled = false;
     }
-  });
+  }
+  addTag.addEventListener("click", () => void commitTag());
 
   function renderTags() {
     tagsHost.replaceChildren(
-      tagChips(document.tags, {
+      tagChips(doc.tags, {
         removable: true,
-        onRemove: async (tag) => {
+        onRemove: async (tag, button) => {
+          setPending(button, "…", true);
           try {
-            await api(`/api/documents/${document.id}/tags`, {
+            await api(`/api/documents/${doc.id}/tags`, {
               method: "PUT",
-              body: { tagIds: document.tags.filter((existing) => existing.id !== tag.id).map((existing) => existing.id) },
+              body: { tagIds: doc.tags.filter((existing) => existing.id !== tag.id).map((existing) => existing.id) },
             });
-            document.tags = document.tags.filter((existing) => existing.id !== tag.id);
+            doc.tags = doc.tags.filter((existing) => existing.id !== tag.id);
             renderTags();
             void refreshStats();
           } catch (error) {
             reportError(error);
+            if (button?.isConnected) setPending(button, "×", false);
           }
         },
       }),
@@ -785,16 +1251,19 @@ async function buildDocument(route) {
 
   function renderNotes() {
     notesHost.replaceChildren();
-    for (const note of document.notes || []) {
+    for (const note of doc.notes || []) {
       const remove = el("button", { type: "button", class: "small danger" }, "Delete");
       remove.addEventListener("click", async () => {
         if (!confirm("Delete this note?")) return;
+        setPending(remove, "Deleting…", true);
         try {
           await api(`/api/notes/${note.id}`, { method: "DELETE" });
-          document.notes = document.notes.filter((candidate) => candidate.id !== note.id);
+          doc.notes = doc.notes.filter((candidate) => candidate.id !== note.id);
           renderNotes();
+          toast("Note deleted.");
         } catch (error) {
           reportError(error);
+          if (remove.isConnected) setPending(remove, "Delete", false);
         }
       });
       notesHost.append(
@@ -806,54 +1275,84 @@ async function buildDocument(route) {
         ),
       );
     }
-    if (!(document.notes || []).length) notesHost.append(el("li", { class: "muted" }, "No notes yet."));
+    if (!(doc.notes || []).length) notesHost.append(el("li", { class: "muted" }, "No notes yet."));
   }
   renderNotes();
 
   const addNote = el("button", { type: "button", class: "small" }, "Add note");
   addNote.addEventListener("click", async () => {
     const body = noteInput.value.trim();
-    if (!body) return;
+    if (!body || addNote.disabled) return;
+    setPending(addNote, "Adding…", true);
+    noteInput.disabled = true;
     try {
-      await api(`/api/documents/${document.id}/notes`, { method: "POST", body: { body } });
+      await api(`/api/documents/${doc.id}/notes`, { method: "POST", body: { body } });
       noteInput.value = "";
-      const { notes } = await api(`/api/documents/${document.id}/notes`);
-      document.notes = notes;
+      const { notes } = await api(`/api/documents/${doc.id}/notes`);
+      doc.notes = notes;
       renderNotes();
+      noteInput.focus();
     } catch (error) {
       reportError(error);
+    } finally {
+      setPending(addNote, "Add note", false);
+      noteInput.disabled = false;
     }
   });
 
-  const saveButton = el("button", { class: "button small" }, "Download original");
-  saveButton.addEventListener("click", async () => {
+  async function downloadOriginal(button) {
+    if (button?.disabled) return;
+    if (button) setPending(button, "Preparing…", true);
     try {
-      await downloadDocument(document.id);
+      await downloadDocument(doc.id);
+      toast("Download started. Check your browser's downloads.");
     } catch (error) {
       reportError(error);
+    } finally {
+      if (button?.isConnected) setPending(button, "Download original", false);
     }
+  }
+
+  function downloadButton(label = "Download original") {
+    const button = el("button", { type: "button", class: "button small" }, label);
+    button.addEventListener("click", () => void downloadOriginal(button));
+    return button;
+  }
+
+  const dateInput = el("input", {
+    id: "doc-date",
+    type: "date",
+    value: doc.documentDate || "",
+    onchange: (event) => {
+      const value = event.target.value || null;
+      void save({ documentDate: value }, () => {
+        event.target.value = doc.documentDate || "";
+      });
+    },
   });
 
+  const reviewedInput = el("input", {
+    type: "checkbox",
+    checked: !!doc.reviewedAt,
+    onchange: (event) => {
+      const value = event.target.checked;
+      void save({ reviewed: value }, () => {
+        event.target.checked = !!doc.reviewedAt;
+      });
+    },
+  });
+
+  const metaButton = downloadButton();
   const meta = el(
     "aside",
     { class: "meta-panel", "aria-label": "Document metadata" },
-    el("h2", null, document.filename),
-    el(
-      "p",
-      { class: "small muted" },
-      document.folder ? el("a", { href: `#/folders?folder=${encodeURIComponent(document.folder)}` }, document.folder) : "Bucket root",
-    ),
-    document.status === "missing" ? el("p", { class: "notice" }, "This object is no longer in the bucket. Metadata and labels are kept.") : null,
+    el("div", { class: "meta-heading" }, el("h2", null, "Metadata"), saveStatus),
+    doc.status === "missing" ? el("p", { class: "notice" }, "This object is no longer in the bucket. Metadata and labels are kept.") : null,
     el("h3", null, "Organise"),
     el(
       "div",
       { class: "meta-form" },
-      el(
-        "div",
-        { class: "field" },
-        el("span", { class: "label" }, "Tags"),
-        tagsHost,
-      ),
+      el("div", { class: "field" }, el("span", { class: "label" }, "Tags"), tagsHost),
       el(
         "div",
         { class: "field" },
@@ -862,16 +1361,22 @@ async function buildDocument(route) {
           "correspondent",
           "Correspondent",
           taxonomy.correspondents,
-          document.correspondentId,
-          (value) => void save({ correspondentId: value }),
-          async () => {
+          doc.correspondentId,
+          (value, select) =>
+            void save({ correspondentId: value }, () => {
+              select.value = doc.correspondentId == null ? "" : String(doc.correspondentId);
+            }),
+          async (select) => {
             const values = await openModal({ title: "New correspondent", fields: [{ name: "name", label: "Name", required: true }] });
             if (!values) return;
             try {
               const created = await api("/api/correspondents", { method: "POST", body: { name: values.name } });
-              await ensureTaxonomy(true);
-              await save({ correspondentId: created.correspondent.id });
-              render();
+              Object.assign(taxonomy, await ensureTaxonomy(true));
+              select.append(el("option", { value: String(created.correspondent.id) }, created.correspondent.name));
+              select.value = String(created.correspondent.id);
+              await save({ correspondentId: created.correspondent.id }, () => {
+                select.value = doc.correspondentId == null ? "" : String(doc.correspondentId);
+              });
             } catch (error) {
               reportError(error);
             }
@@ -886,43 +1391,30 @@ async function buildDocument(route) {
           "documentType",
           "Document type",
           taxonomy.documentTypes,
-          document.documentTypeId,
-          (value) => void save({ documentTypeId: value }),
-          async () => {
+          doc.documentTypeId,
+          (value, select) =>
+            void save({ documentTypeId: value }, () => {
+              select.value = doc.documentTypeId == null ? "" : String(doc.documentTypeId);
+            }),
+          async (select) => {
             const values = await openModal({ title: "New document type", fields: [{ name: "name", label: "Name", required: true }] });
             if (!values) return;
             try {
               const created = await api("/api/document-types", { method: "POST", body: { name: values.name } });
-              await ensureTaxonomy(true);
-              await save({ documentTypeId: created.documentType.id });
-              render();
+              Object.assign(taxonomy, await ensureTaxonomy(true));
+              select.append(el("option", { value: String(created.documentType.id) }, created.documentType.name));
+              select.value = String(created.documentType.id);
+              await save({ documentTypeId: created.documentType.id }, () => {
+                select.value = doc.documentTypeId == null ? "" : String(doc.documentTypeId);
+              });
             } catch (error) {
               reportError(error);
             }
           },
         ),
       ),
-      el(
-        "div",
-        { class: "field" },
-        el("label", { for: "doc-date" }, "Document date"),
-        el("input", {
-          id: "doc-date",
-          type: "date",
-          value: document.documentDate || "",
-          onchange: (event) => void save({ documentDate: event.target.value || null }),
-        }),
-      ),
-      el(
-        "label",
-        { class: "small" },
-        el("input", {
-          type: "checkbox",
-          checked: !!document.reviewedAt,
-          onchange: (event) => void save({ reviewed: event.target.checked }),
-        }),
-        " Reviewed",
-      ),
+      el("div", { class: "field" }, el("label", { for: "doc-date" }, "Document date"), dateInput),
+      el("label", { class: "small" }, reviewedInput, " Reviewed"),
     ),
     el("h3", null, "Notes"),
     notesHost,
@@ -933,57 +1425,96 @@ async function buildDocument(route) {
       "dl",
       null,
       el("dt", null, "Path"),
-      el("dd", { class: "mono" }, document.objectKey),
+      el("dd", { class: "mono" }, doc.objectKey),
       el("dt", null, "Size"),
-      el("dd", null, formatBytes(document.size)),
+      el("dd", null, formatBytes(doc.size)),
       el("dt", null, "Content type"),
-      el("dd", null, document.mimeType),
+      el("dd", null, doc.mimeType),
       el("dt", null, "ETag"),
-      el("dd", { class: "mono" }, document.etag || "—"),
+      el("dd", { class: "mono" }, doc.etag || "—"),
       el("dt", null, "S3 modified"),
-      el("dd", null, formatTimestamp(document.s3LastModified)),
+      el("dd", null, formatTimestamp(doc.s3LastModified)),
       el("dt", null, "First seen"),
-      el("dd", null, formatTimestamp(document.firstSeenAt)),
+      el("dd", null, formatTimestamp(doc.firstSeenAt)),
     ),
-    el("div", { class: "filter-actions" }, saveButton),
+    el("div", { class: "filter-actions" }, metaButton),
   );
 
   const viewerPanel = el("div", null, viewerHost);
+  const origin = state.lastListing;
+  const back = el("a", { class: "button small back-link", href: origin?.hash || "#/documents" }, origin ? "← Back to results" : "← All documents");
+  back.addEventListener("click", (event) => {
+    if (!origin) return;
+    event.preventDefault();
+    state.restoreScroll = { hash: origin.hash, y: origin.scrollY };
+    if (window.location.hash === origin.hash) {
+      void render();
+      return;
+    }
+    history.back();
+    setTimeout(() => {
+      if (window.location.hash !== origin.hash) {
+        // If history landed somewhere else, make the fallback a fresh restore
+        // rather than losing the remembered scroll position.
+        state.restoreScroll = { hash: origin.hash, y: origin.scrollY };
+        window.location.hash = origin.hash;
+      }
+    }, 300);
+  });
 
-  const container = el("div", null, el("div", { class: "page-head" }, el("a", { class: "button small", href: `#/documents` }, "← Back to documents")), el("div", { class: "doc-layout" }, viewerPanel, meta));
+  container.append(
+    el(
+      "div",
+      { class: "page-head doc-head" },
+      el(
+        "div",
+        { class: "doc-head-main" },
+        back,
+        el(
+          "div",
+          { class: "doc-title-row" },
+          el("h1", null, doc.filename),
+          doc.status === "missing" ? el("span", { class: "badge warn" }, "missing") : null,
+          doc.reviewedAt ? null : el("span", { class: "badge" }, "unreviewed"),
+        ),
+        el(
+          "p",
+          { class: "doc-subtitle small muted" },
+          doc.folder ? el("a", { href: `#/folders?folder=${encodeURIComponent(doc.folder)}` }, doc.folder) : "Bucket root",
+          ` · ${kindLabel(kind)} · ${formatBytes(doc.size)}`,
+        ),
+      ),
+    ),
+    el("div", { class: "doc-layout" }, viewerPanel, meta),
+  );
 
   if (kind === "pdf") {
     container._afterAppend = () => {
       void mountPdfViewer(viewerHost, {
-        documentId: document.id,
-        onDownload: () => void downloadDocument(document.id).catch(reportError),
+        documentId: doc.id,
+        onDownload: () => downloadOriginal(null),
       }).then((handle) => {
         state.viewer = handle;
       });
     };
   } else if (kind === "image") {
     viewerHost.append(
-      el("div", { class: "viewer-toolbar" }, el("span", { class: "small muted" }, document.filename), el("span", { class: "spacer" }), saveButton.cloneNode(true)),
-      el("div", { class: "image-preview" }, el("img", { src: contentUrl(document.id), alt: document.filename, loading: "eager" })),
+      el("div", { class: "viewer-toolbar" }, el("span", { class: "small muted" }, doc.filename), el("span", { class: "spacer" }), downloadButton()),
+      el("div", { class: "image-preview" }, el("img", { src: contentUrl(doc.id), alt: doc.filename, loading: "eager" })),
     );
-    const downloadAgain = viewerHost.querySelector(".viewer-toolbar button");
-    downloadAgain?.addEventListener("click", () => void downloadDocument(document.id).catch(reportError));
   } else if (kind === "text" || kind === "markdown") {
-    const body = el("div", { class: kind === "markdown" ? "markdown-preview" : "text-preview" }, el("p", { class: "muted" }, "Loading…"));
+    const previewBody = el("div", { class: kind === "markdown" ? "markdown-preview" : "text-preview" }, el("p", { class: "muted" }, "Loading…"));
     viewerHost.append(
-      el("div", { class: "viewer-toolbar" }, el("span", { class: "small muted" }, document.filename), el("span", { class: "spacer" }), saveButton.cloneNode(true)),
-      body,
+      el("div", { class: "viewer-toolbar" }, el("span", { class: "small muted" }, doc.filename), el("span", { class: "spacer" }), downloadButton()),
+      previewBody,
     );
-    viewerHost.querySelector(".viewer-toolbar button")?.addEventListener("click", () => void downloadDocument(document.id).catch(reportError));
     container._afterAppend = async () => {
       try {
-        const text = await fetchText(document.id);
-        if (kind === "markdown") renderMarkdown(text, body);
-        // `document` here is the catalog row, so assign text rather than calling
-        // the DOM factory through it.
-        else body.textContent = text || "This file is empty.";
+        const text = await fetchText(doc.id);
+        if (kind === "markdown") renderMarkdown(text, previewBody);
+        else previewBody.textContent = text || "This file is empty.";
       } catch (error) {
-        body.replaceChildren(el("p", { class: "muted" }, error.message));
+        previewBody.replaceChildren(el("p", { class: "muted" }, error.message));
       }
     };
   } else {
@@ -991,10 +1522,10 @@ async function buildDocument(route) {
       el(
         "div",
         { class: "fallback" },
-        el("span", { class: `type-pill kind-${kind}` }, document.extension || kindLabel(kind)),
+        el("span", { class: `type-pill kind-${kind}` }, doc.extension || kindLabel(kind)),
         el("h2", null, "Preview is not available for this format"),
-        el("p", { class: "muted" }, `${document.mimeType} · ${formatBytes(document.size)}. The original file downloads unchanged from S3.`),
-        saveButton,
+        el("p", { class: "muted" }, `${doc.mimeType} · ${formatBytes(doc.size)}. The original file downloads unchanged from S3.`),
+        downloadButton(),
       ),
     );
   }
@@ -1003,6 +1534,20 @@ async function buildDocument(route) {
 }
 
 /* --------------------------------------------------------------- taxonomy UI ---- */
+
+function tagChips(tags, { removable = false, onRemove = null } = {}) {
+  if (!tags || !tags.length) return el("span", { class: "muted small" }, "—");
+  return el(
+    "span",
+    null,
+    tags.map((tag) => {
+      const remove = removable
+        ? el("button", { type: "button", "aria-label": `Remove tag ${tag.name}`, onclick: () => onRemove?.(tag, remove) }, "×")
+        : null;
+      return el("span", { class: "chip", title: tag.description || tag.name }, el("span", { class: "dot", style: tag.color ? `background:${tag.color}` : "" }), tag.name, remove);
+    }),
+  );
+}
 
 function tagTree(tags) {
   const byId = new Map(tags.map((tag) => [tag.id, tag]));
@@ -1028,9 +1573,9 @@ async function buildTags() {
   const tags = (await ensureTaxonomy(true)).tags;
   const rows = tagTree(tags);
 
-  const container = el(
-    "div",
-    null,
+  const container = el("div");
+  container._meta = { title: "Tags", announcement: `${tags.length} tags. Hierarchical labels for the catalog.` };
+  container.append(
     el(
       "div",
       { class: "page-head" },
@@ -1048,12 +1593,14 @@ async function buildTags() {
       {
         "aria-label": `Move ${tag.name}`,
         onchange: async (event) => {
+          event.target.disabled = true;
           try {
             await api(`/api/tags/${tag.id}`, { method: "PATCH", body: { parentId: event.target.value ? Number(event.target.value) : null } });
-            render();
+            await render();
           } catch (error) {
             reportError(error);
             event.target.value = tag.parentId ? String(tag.parentId) : "";
+            event.target.disabled = false;
           }
         },
       },
@@ -1086,7 +1633,13 @@ async function buildTags() {
       title: parent ? `Edit “${parent.name}”` : "New tag",
       fields: [
         { name: "name", label: "Name", required: true, value: parent?.name || "" },
-        { name: "parentId", label: "Parent", type: "select", value: parent?.parentId ?? "", options: [{ value: "", label: "Root" }, ...tags.filter((tag) => tag.id !== parent?.id).map((tag) => ({ value: String(tag.id), label: tag.name }))] },
+        {
+          name: "parentId",
+          label: "Parent",
+          type: "select",
+          value: parent?.parentId ?? "",
+          options: [{ value: "", label: "Root" }, ...tags.filter((tag) => tag.id !== parent?.id).map((tag) => ({ value: String(tag.id), label: tag.name }))],
+        },
         { name: "color", label: "Colour (hex)", value: parent?.color || "", placeholder: "#2f5d46" },
         { name: "description", label: "Description", value: parent?.description || "" },
       ],
@@ -1213,9 +1766,9 @@ async function buildSimpleTaxonomy(kind) {
     );
   }
 
-  return el(
-    "div",
-    null,
+  const container = el("div");
+  container._meta = { title: config.title, announcement: `${rows.length} ${config.title.toLowerCase()}.` };
+  container.append(
     el(
       "div",
       { class: "page-head" },
@@ -1224,6 +1777,7 @@ async function buildSimpleTaxonomy(kind) {
     ),
     list,
   );
+  return container;
 }
 
 async function buildSaved() {
@@ -1264,7 +1818,13 @@ async function buildSaved() {
     );
   }
 
-  return el("div", null, el("div", { class: "page-head" }, el("div", null, el("h1", null, "Saved searches"), el("p", null, "Stored filter definitions, re-run against the live catalog."))), list);
+  const container = el("div");
+  container._meta = { title: "Saved searches", announcement: `${savedSearches.length} saved searches.` };
+  container.append(
+    el("div", { class: "page-head" }, el("div", null, el("h1", null, "Saved searches"), el("p", null, "Stored filter definitions, re-run against the live catalog."))),
+    list,
+  );
+  return container;
 }
 
 /* --------------------------------------------------------------- settings ---- */
@@ -1275,19 +1835,24 @@ async function buildSettings() {
   state.stats = stats.stats;
 
   const syncInfo = el("p", { class: "small muted" });
-  const progress = el("div", { class: "progress" }, el("div", { style: "width:0%" }));
+  const progress = el("div", { class: "progress", role: "progressbar", "aria-label": "Sync progress", "aria-valuemin": "0", "aria-valuemax": "100" });
+  progress.append(el("div", { style: "width:0%" }));
 
   function paintSync(sync) {
     if (!sync) {
       syncInfo.textContent = "Never synced.";
       progress.firstChild.style.width = "0%";
+      progress.setAttribute("aria-valuenow", "0");
+      progress.setAttribute("aria-valuetext", "Never synced");
       return;
     }
     // Page counts vary with bucket size and the 250-object page size, so the bar
     // is an indicator: it fills by pages and only reaches 100% when the pass ends.
     const width = sync.status === "completed" ? 100 : Math.min(95, sync.pagesCompleted * 4);
     progress.firstChild.style.width = `${width}%`;
+    progress.setAttribute("aria-valuenow", String(width));
     syncInfo.textContent = `${sync.status} · generation ${sync.generation} · ${sync.objectsSeen} seen, ${sync.objectsExcluded} excluded, ${sync.objectsInserted} added, ${sync.objectsUpdated} refreshed, ${sync.objectsMissing} missing · ${sync.pagesCompleted} pages${sync.error ? ` · error: ${sync.error}` : ""}`;
+    progress.setAttribute("aria-valuetext", syncInfo.textContent);
   }
   paintSync(status.sync);
 
@@ -1312,8 +1877,17 @@ async function buildSettings() {
   }
 
   const syncNext = el("button", { type: "button", class: "primary" }, "Sync next page");
+  const syncAll = el("button", { type: "button" }, "Sync whole bucket");
+  const restart = el("button", { type: "button" }, "Restart sync");
+
+  function setSyncBusy(busy) {
+    for (const button of [syncNext, syncAll, restart]) button.disabled = busy;
+  }
+
   syncNext.addEventListener("click", async () => {
-    syncNext.disabled = true;
+    if (syncNext.disabled) return;
+    setSyncBusy(true);
+    setPending(syncNext, "Syncing…", true);
     try {
       const result = await syncPage(false);
       toast(result.page.finished ? "Sync complete." : `Page synced: ${result.page.objects} objects.`);
@@ -1322,24 +1896,27 @@ async function buildSettings() {
     } catch (error) {
       reportError(error);
     } finally {
-      syncNext.disabled = false;
+      setSyncBusy(false);
+      if (syncNext.isConnected) setPending(syncNext, "Sync next page", false);
     }
   });
 
-  const syncAll = el("button", { type: "button" }, "Sync whole bucket");
   syncAll.addEventListener("click", async () => {
-    syncAll.disabled = true;
+    if (syncAll.disabled) return;
+    setSyncBusy(true);
     let pages = 0;
     try {
       let finished = false;
       while (!finished && pages < 120) {
+        syncAll.textContent = `Syncing page ${pages + 1}…`;
+        syncAll.setAttribute("aria-busy", "true");
         const result = await syncPage(false);
         paintSync(result.sync);
         pages += 1;
         finished = result.page.finished;
         toast(`Synced page ${pages}: ${result.page.objects} objects…`);
-        // Space page requests out: D1 limits the work it accepts in a ten-second
-        // window, and the cursor makes a pause free.
+        // Space page requests out: a full pass is many requests, and the cursor
+        // makes a pause free.
         if (!finished) await new Promise((resolve) => setTimeout(resolve, 250));
       }
       toast(finished ? `Catalog sync complete after ${pages} page(s).` : "Stopped after 120 pages; run again to continue.");
@@ -1348,19 +1925,27 @@ async function buildSettings() {
     } catch (error) {
       reportError(error);
     } finally {
-      syncAll.disabled = false;
+      setSyncBusy(false);
+      if (syncAll.isConnected) {
+        syncAll.textContent = "Sync whole bucket";
+        syncAll.removeAttribute("aria-busy");
+      }
     }
   });
 
-  const restart = el("button", { type: "button" }, "Restart sync");
   restart.addEventListener("click", async () => {
     if (!confirm("Restart from the first object? Progress counters reset; catalog rows are kept.")) return;
+    setSyncBusy(true);
+    restart.textContent = "Restarting…";
     try {
       await syncPage(true);
       toast("New sync generation started.");
       await render();
     } catch (error) {
       reportError(error);
+    } finally {
+      setSyncBusy(false);
+      if (restart.isConnected) restart.textContent = "Restart sync";
     }
   });
 
@@ -1399,10 +1984,10 @@ async function buildSettings() {
     el(
       "div",
       { class: "field" },
-      el("span", { class: "label" }, "Kind"),
+      el("label", { for: "rule-kind" }, "Kind"),
       el(
         "select",
-        { name: "kind" },
+        { id: "rule-kind", name: "kind" },
         ["prefix", "segment", "suffix"].map((kind) => el("option", { value: kind }, kind)),
       ),
     ),
@@ -1410,14 +1995,18 @@ async function buildSettings() {
     el("div", { class: "field" }, el("label", { for: "rule-note" }, "Note"), el("input", { id: "rule-note", name: "note", placeholder: "Why this is hidden" })),
     el("div", { class: "filter-actions", style: "grid-column:1/-1" }, el("button", { type: "submit", class: "primary" }, "Add rule")),
   );
+  const addRuleButton = addRuleForm.querySelector('button[type="submit"]');
   addRuleForm.addEventListener("submit", async (event) => {
     event.preventDefault();
+    if (addRuleButton.disabled) return;
     const data = new FormData(addRuleForm);
+    setPending(addRuleButton, "Adding…", true);
     try {
       await api("/api/exclusions", { method: "POST", body: { kind: data.get("kind"), pattern: data.get("pattern"), note: data.get("note") || null } });
       await render();
     } catch (error) {
       reportError(error);
+      if (addRuleButton.isConnected) setPending(addRuleButton, "Add rule", false);
     }
   });
 
@@ -1425,15 +2014,15 @@ async function buildSettings() {
     el("tr", null, el("td", null, row.extension ? `.${row.extension}` : "(none)"), el("td", null, String(row.count)), el("td", null, formatBytes(row.bytes))),
   );
 
-  return el(
-    "div",
-    null,
+  const container = el("div");
+  container._meta = { title: "Settings", announcement: "Settings. Catalog synchronization, sensitive prefixes, and capacity." };
+  container.append(
     el("div", { class: "page-head" }, el("div", null, el("h1", null, "Settings"), el("p", null, "Catalog synchronisation, sensitive prefixes and capacity measurements."))),
     el(
       "section",
       { class: "panel" },
       el("h2", null, "Synchronisation"),
-      el("p", { class: "small muted" }, "One request reads one S3 listing page (up to 250 objects). The cursor is stored in D1, so the run survives a closed tab."),
+      el("p", { class: "small muted" }, "One request reads one S3 listing page (up to 250 objects). The cursor is stored in the catalogue database, so the run survives a closed tab."),
       progress,
       syncInfo,
       el("div", { class: "filter-actions" }, syncNext, syncAll, restart),
@@ -1457,7 +2046,7 @@ async function buildSettings() {
         el("div", { class: "stat" }, el("div", { class: "value" }, String(stats.stats.documents.total)), el("div", { class: "label" }, "documents")),
         el("div", { class: "stat" }, el("div", { class: "value" }, String(stats.stats.taxonomy.tags)), el("div", { class: "label" }, "tags")),
         el("div", { class: "stat" }, el("div", { class: "value" }, String(stats.stats.documents.missing)), el("div", { class: "label" }, "missing objects")),
-        el("div", { class: "stat" }, el("div", { class: "value" }, formatBytes(stats.stats.storage.databaseSizeBytes || 0)), el("div", { class: "label" }, "D1 used (500 MB limit)")),
+        el("div", { class: "stat" }, el("div", { class: "value" }, formatBytes(stats.stats.storage.databaseSizeBytes || 0)), el("div", { class: "label" }, "Catalogue size")),
       ),
       el(
         "table",
@@ -1481,61 +2070,91 @@ async function buildSettings() {
       ),
     ),
   );
+  return container;
 }
 
 /* ----------------------------------------------------------------- bulk ----- */
+
+function setBulkBusy(busy) {
+  for (const button of bulkBar.querySelectorAll("button")) button.disabled = busy;
+  // Selection must not change while the bulk request owns it.
+  for (const box of view.querySelectorAll(".doc-table input[type=checkbox], .select-shown")) box.disabled = busy;
+  if (busy) bulkBar.setAttribute("aria-busy", "true");
+  else bulkBar.removeAttribute("aria-busy");
+}
+
+function clearSelection() {
+  state.selection.clear();
+  for (const row of view.querySelectorAll(".doc-table tbody tr")) {
+    const checkbox = row.querySelector("input[type=checkbox]");
+    if (!checkbox) continue;
+    checkbox.checked = false;
+    row.classList.remove("is-selected");
+  }
+  updateBulkBar();
+  syncSelectionControls();
+}
+
+function syncBulkHeight() {
+  document.documentElement.style.setProperty("--bulk-height", `${bulkBar.hidden ? 0 : bulkBar.offsetHeight}px`);
+}
 
 function updateBulkBar() {
   if (!state.selection.size) {
     bulkBar.hidden = true;
     bulkBar.replaceChildren();
+    bulkBar.removeAttribute("aria-busy");
+    document.body.classList.remove("has-bulk");
+    syncBulkHeight();
     return;
   }
 
-  const count = el("span", { class: "count" }, `${state.selection.size} selected`);
-  const clear = el("button", { type: "button" }, "Clear");
-  clear.addEventListener("click", () => {
-    state.selection.clear();
-    for (const row of document.querySelectorAll(".doc-table tbody tr")) row.classList.remove("is-selected");
-    for (const box of document.querySelectorAll(".doc-table tbody input[type=checkbox]")) box.checked = false;
-    updateBulkBar();
-  });
-
-  const addTag = el("button", { type: "button" }, "Add tag");
-  addTag.addEventListener("click", () => void bulkTag(true));
-
-  const removeTag = el("button", { type: "button" }, "Remove tag");
-  removeTag.addEventListener("click", () => void bulkTag(false));
-
-  const correspondent = el("button", { type: "button" }, "Correspondent");
-  correspondent.addEventListener("click", () => void bulkField("correspondentId", "Correspondent", state.taxonomy.correspondents));
-
-  const type = el("button", { type: "button" }, "Type");
-  type.addEventListener("click", () => void bulkField("documentTypeId", "Document type", state.taxonomy.documentTypes));
-
-  const reviewed = el("button", { type: "button" }, "Mark reviewed");
-  reviewed.addEventListener("click", async () => {
-    await runBulk({ reviewed: true });
-  });
+  const count = el("span", { class: "count", role: "status", "aria-live": "polite" }, `${state.selection.size} selected${state.selection.size >= MAX_BULK_SELECTION ? " (max)" : ""}`);
+  const addTag = el("button", { type: "button", disabled: state.bulkPending, onclick: () => void bulkTag(true) }, "Add tag");
+  const removeTag = el("button", { type: "button", disabled: state.bulkPending, onclick: () => void bulkTag(false) }, "Remove tag");
+  const correspondent = el("button", { type: "button", disabled: state.bulkPending, onclick: () => void bulkField("correspondentId", "Correspondent", state.taxonomy.correspondents) }, "Correspondent");
+  const type = el("button", { type: "button", disabled: state.bulkPending, onclick: () => void bulkField("documentTypeId", "Document type", state.taxonomy.documentTypes) }, "Type");
+  const reviewed = el("button", { type: "button", disabled: state.bulkPending, onclick: () => void runBulk({ reviewed: true }) }, "Mark reviewed");
+  const clear = el("button", { type: "button", disabled: state.bulkPending, onclick: clearSelection }, "Clear");
 
   bulkBar.replaceChildren(count, addTag, removeTag, correspondent, type, reviewed, clear);
   bulkBar.hidden = false;
+  if (state.bulkPending) bulkBar.setAttribute("aria-busy", "true");
+  else bulkBar.removeAttribute("aria-busy");
+  document.body.classList.add("has-bulk");
+  syncBulkHeight();
 }
 
 async function runBulk(patch) {
+  if (state.bulkPending || !state.selection.size) return;
+  const selectedCount = state.selection.size;
+  state.bulkPending = true;
+  setBulkBusy(true);
+  const countLabel = bulkBar.querySelector(".count");
+  if (countLabel) countLabel.textContent = `Updating ${plural(selectedCount, "document")}…`;
   try {
-    await api("/api/documents/bulk", { method: "PATCH", body: { ids: [...state.selection], ...patch } });
+    const summary = await api("/api/documents/bulk", { method: "PATCH", body: { ids: [...state.selection], ...patch } });
+    const count = Number(summary?.documents ?? state.selection.size);
     state.selection.clear();
-    toast("Updated.");
+    toast(`${plural(count, "document")} updated.`);
     await refreshStats();
     await render();
   } catch (error) {
     reportError(error);
+  } finally {
+    state.bulkPending = false;
+    setBulkBusy(false);
+    updateBulkBar();
   }
 }
 
 async function bulkTag(add) {
-  await ensureTaxonomy(true);
+  try {
+    await ensureTaxonomy(true);
+  } catch (error) {
+    reportError(error);
+    return;
+  }
   const values = await openModal({
     title: add ? "Add a tag to the selection" : "Remove a tag from the selection",
     fields: [
@@ -1554,7 +2173,12 @@ async function bulkTag(add) {
 }
 
 async function bulkField(field, label, options) {
-  await ensureTaxonomy(true);
+  try {
+    await ensureTaxonomy(true);
+  } catch (error) {
+    reportError(error);
+    return;
+  }
   const values = await openModal({
     title: `Set ${label.toLowerCase()}`,
     fields: [
@@ -1574,16 +2198,53 @@ async function bulkField(field, label, options) {
 /* ------------------------------------------------------------------ error ---- */
 
 function errorPane(error) {
-  return el(
+  const status = Number(error?.status);
+  const route = parseHash();
+  const docRoute = route.segments[0] === "doc";
+  let title = "This view could not load";
+  let message = error?.message || "Something went wrong.";
+  let retry = true;
+  let back = docRoute ? { href: "#/documents", label: "All documents" } : null;
+
+  if (status === 404) {
+    title = docRoute ? "Document not found" : "Page not found";
+    message = docRoute
+      ? "This document is not in the catalog, or its object is hidden by an exclusion rule."
+      : "That address does not match a view in this catalog.";
+    retry = false;
+  } else if (status === 503 || status === 429) {
+    title = "The catalog is busy";
+    message = "The database is handling another request. Try again in a moment.";
+  } else if (status === 401 || status === 403) {
+    title = "Your session may have expired";
+    message = "Reload the page to sign in through Cloudflare Access again.";
+    retry = false;
+    back = null;
+  } else if (error instanceof TypeError) {
+    title = "Could not reach the catalog";
+    message = "Check your connection and try again.";
+  } else if (Number.isFinite(status) && status >= 500) {
+    title = "The catalog hit a problem";
+    message = "Try again; if it keeps failing, check the Worker logs.";
+  }
+
+  const actions = [];
+  if (retry) actions.push(el("button", { type: "button", class: "primary", onclick: () => void render() }, "Try again"));
+  if (status === 401 || status === 403) actions.push(el("button", { type: "button", class: "primary", onclick: () => window.location.reload() }, "Reload"));
+  if (back) actions.push(el("a", { class: "button", href: back.href }, back.label));
+
+  const pane = el(
     "div",
-    { class: "empty" },
-    el("h2", null, "This view could not load"),
-    el("p", null, error?.message || "Unknown error"),
-    el("button", { type: "button", onclick: () => render() }, "Try again"),
+    { class: "empty", role: "alert" },
+    el("h2", null, title),
+    el("p", null, message),
+    actions.length ? el("div", { class: "empty-actions" }, actions) : null,
   );
+  pane._meta = { title, announcement: `${title}. ${message}` };
+  return pane;
 }
 
-/* ------------------------------------------------------------------ router ---- */
+/* ----------------------------------------------------------------- router ---- */
 
 async function buildView(route) {
   const [section, param] = route.segments;
@@ -1607,8 +2268,17 @@ async function buildView(route) {
       return buildSaved();
     case "settings":
       return buildSettings();
-    default:
-      return el("div", { class: "empty" }, el("h2", null, "Page not found"), el("p", null, `No view for “${param || section}”.`), el("a", { class: "button", href: "#/documents" }, "Back to documents"));
+    default: {
+      const pane = el(
+        "div",
+        { class: "empty" },
+        el("h2", null, "Page not found"),
+        el("p", null, `No view for “${param || section}”.`),
+        el("div", { class: "empty-actions" }, el("a", { class: "button", href: "#/documents" }, "Back to documents")),
+      );
+      pane._meta = { title: "Page not found", announcement: "Page not found." };
+      return pane;
+    }
   }
 }
 
@@ -1626,30 +2296,78 @@ async function render() {
   }
 
   const route = parseHash();
+  if (route.segments[0] !== "doc") state.lastListing = null;
   searchInput.value = route.query.get("q") || "";
+  updateSearchClear();
 
+  beginRoute();
   try {
     const node = await buildView(route);
     if (token !== state.renderToken) return;
     view.replaceChildren(node);
+    syncSelectionControls();
+    applyMeta(node);
+    endRoute();
     if (typeof node._afterAppend === "function") node._afterAppend();
-    view.focus({ preventScroll: true });
-    window.scrollTo({ top: 0 });
+    focusRoute();
+    const restore = state.restoreScroll;
+    state.restoreScroll = null;
+    if (restore && restore.hash === window.location.hash) window.scrollTo({ top: restore.y, behavior: "instant" });
+    else window.scrollTo({ top: 0, behavior: "instant" });
   } catch (error) {
     if (token !== state.renderToken) return;
-    view.replaceChildren(errorPane(error));
+    const pane = errorPane(error);
+    view.replaceChildren(pane);
+    syncSelectionControls();
+    applyMeta(pane);
+    endRoute();
+    focusRoute();
+    window.scrollTo({ top: 0, behavior: "instant" });
   }
 }
 
 /* ------------------------------------------------------------------ boot ----- */
 
+function updateSearchClear() {
+  searchClear.hidden = !searchInput.value;
+}
+
+function clearSearch({ navigateToList = true } = {}) {
+  searchInput.value = "";
+  updateSearchClear();
+  const route = parseHash();
+  if (navigateToList && (route.segments[0] === "documents" || route.segments[0] === "inbox")) {
+    const next = new URLSearchParams(route.query);
+    next.delete("q");
+    next.delete("cursor");
+    navigate(route.path, next);
+  } else {
+    searchInput.focus();
+  }
+}
+
 searchForm.addEventListener("submit", (event) => {
   event.preventDefault();
   const term = searchInput.value.trim();
-  const next = new URLSearchParams();
+  const route = parseHash();
+  const section = route.segments[0];
+  const listing = section === undefined || section === "documents" || section === "inbox";
+  // A folder view keeps its folder and subfolder filters by moving to the
+  // listing, where those filters are visible as chips.
+  const keepFilters = listing || section === "folders";
+  const next = keepFilters ? new URLSearchParams(route.query) : new URLSearchParams();
+  next.delete("cursor");
+  next.delete("limit");
+  // Folder browsing is recursive; the listing's folder filter is exact unless
+  // this is set, so keep the results equivalent when searching from a folder.
+  if (section === "folders") next.set("includeSubfolders", "true");
   if (term) next.set("q", term);
-  navigate("/documents", next);
+  else next.delete("q");
+  navigate(listing ? route.path : "/documents", next);
 });
+
+searchInput.addEventListener("input", updateSearchClear);
+searchClear.addEventListener("click", () => clearSearch());
 
 document.addEventListener("keydown", (event) => {
   if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
@@ -1657,12 +2375,36 @@ document.addEventListener("keydown", (event) => {
     searchInput.focus();
     searchInput.select();
   }
-  if (event.key === "Escape" && document.activeElement === searchInput && searchInput.value) {
-    searchInput.value = "";
+  if (event.key === "Escape" && document.activeElement === searchInput) {
+    if (searchInput.value) {
+      event.preventDefault();
+      clearSearch();
+    } else {
+      searchInput.blur();
+    }
+  } else if (event.key === "Escape" && !event.defaultPrevented) {
+    const target = event.target;
+    const typing = target instanceof HTMLElement && target.closest("input[type=search], input[type=text], input[type=date], textarea, select, [contenteditable=true]");
+    const current = parseHash();
+    if (!typing && !document.querySelector("[role=dialog]") && current.query.has("q")) {
+      event.preventDefault();
+      clearSearch();
+    }
   }
 });
 
 window.addEventListener("hashchange", () => void render());
-window.addEventListener("DOMContentLoaded", () => {
+
+function start() {
+  const isMac = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
+  searchKbd.textContent = isMac ? "⌘ K" : "Ctrl K";
+  if (!window.location.hash) history.replaceState(null, "", "#/documents");
+  // Paint the first-load skeleton before the header stats request, not only
+  // once the listing request starts.
+  if (!view.childElementCount) view.replaceChildren(skeletonView());
+  view.setAttribute("aria-busy", "true");
   void refreshStats().finally(() => void render());
-});
+}
+
+if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", start);
+else start();

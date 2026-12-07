@@ -26,7 +26,7 @@ import { MAX_RULES } from "../src/exclusions.mjs";
 import { createTestDatabase, createTagRow, insertDocument } from "./helpers.mjs";
 
 test("tag creation validates parent, colour and uniqueness", async () => {
-  const { db } = createTestDatabase();
+  const { db } = await createTestDatabase();
   const parent = await createTagRow(db, "finance");
 
   const child = await createTag(db, { name: "  taxes  ", parentId: parent, color: "#336699", description: "Filed returns" });
@@ -41,7 +41,7 @@ test("tag creation validates parent, colour and uniqueness", async () => {
 });
 
 test("tags can be moved, recoloured and re-described", async () => {
-  const { db } = createTestDatabase();
+  const { db } = await createTestDatabase();
   const finance = await createTagRow(db, "finance");
   const taxes = await createTagRow(db, "taxes", { parentId: finance });
   const school = await createTagRow(db, "school");
@@ -55,7 +55,10 @@ test("tags can be moved, recoloured and re-described", async () => {
 
   const detached = await updateTag(db, taxes, { parentId: null });
   assert.equal(detached.parentId, null);
-  assert.equal(detached.color, null);
+  assert.equal(detached.color, "#abcdef", "an omitted field is preserved in the response and the row");
+
+  const cleared = await updateTag(db, taxes, { color: null });
+  assert.equal(cleared.color, null, "an explicit null clears the colour");
 
   await assert.rejects(() => updateTag(db, taxes, { parentId: 9999 }), /Parent tag does not exist/);
   await assert.rejects(() => updateTag(db, taxes, { color: "#xyz" }), /hex colour/);
@@ -74,7 +77,7 @@ test("subtree expansion is cycle-safe and returns each id once", () => {
 });
 
 test("document tag assignment de-duplicates and caps the tag count", async () => {
-  const { db } = createTestDatabase();
+  const { db } = await createTestDatabase();
   const id = await insertDocument(db, { key: "School/a.pdf" });
   const tag = await createTagRow(db, "school");
   assert.deepEqual(await setDocumentTags(db, id, [tag, tag, String(tag)]), [tag]);
@@ -82,14 +85,12 @@ test("document tag assignment de-duplicates and caps the tag count", async () =>
 });
 
 test("bulk edits cover every field and tolerate empty tag lists", async () => {
-  const { db, raw } = createTestDatabase();
+  const { db, raw } = await createTestDatabase();
   const first = await insertDocument(db, { key: "School/a.pdf", docDate: "2025-01-01" });
   const second = await insertDocument(db, { key: "School/b.pdf" });
   const tag = await createTagRow(db, "school");
-  const typeResult = await db.prepare("INSERT INTO document_types (name, name_norm) VALUES ('Scan', 'scan')").run();
-  const type = typeResult.meta.last_row_id;
-  const correspondentResult = await db.prepare("INSERT INTO correspondents (name, name_norm) VALUES ('Bank', 'bank')").run();
-  const correspondent = correspondentResult.meta.last_row_id;
+  const type = (await db.one("INSERT INTO document_types (name, name_norm) VALUES ('Scan', 'scan') RETURNING id")).id;
+  const correspondent = (await db.one("INSERT INTO correspondents (name, name_norm) VALUES ('Bank', 'bank') RETURNING id")).id;
 
   const summary = await bulkUpdateDocuments(
     db,
@@ -107,7 +108,7 @@ test("bulk edits cover every field and tolerate empty tag lists", async () => {
   assert.deepEqual(summary.addedTagIds, [tag]);
   assert.deepEqual(summary.removedTagIds, []);
 
-  const rows = raw.prepare("SELECT doc_date, correspondent_id, document_type_id, reviewed_at, updated_by FROM documents ORDER BY id").all();
+  const rows = (await raw.query("SELECT doc_date, correspondent_id, document_type_id, reviewed_at, updated_by FROM documents ORDER BY id")).rows;
   assert.deepEqual(rows.map((row) => row.doc_date), ["2026-05-05", "2026-05-05"]);
   assert.equal(rows[0].correspondent_id, correspondent);
   assert.equal(rows[0].document_type_id, type);
@@ -121,7 +122,7 @@ test("bulk edits cover every field and tolerate empty tag lists", async () => {
 });
 
 test("reviewed:false clears the review stamp on a single document", async () => {
-  const { db } = createTestDatabase();
+  const { db } = await createTestDatabase();
   const id = await insertDocument(db, { key: "School/a.pdf", reviewed: true });
   const cleared = await updateDocument(db, id, { reviewed: false }, "me@example.com");
   assert.equal(cleared.reviewedAt, null);
@@ -129,7 +130,7 @@ test("reviewed:false clears the review stamp on a single document", async () => 
 });
 
 test("folders validate their path and report truncation", async () => {
-  const { db } = createTestDatabase();
+  const { db } = await createTestDatabase();
   await insertDocument(db, { key: "School/2017/a.pdf" });
   await insertDocument(db, { key: "School/2018/b.pdf" });
   await insertDocument(db, { key: "Taxes/c.pdf" });
@@ -148,8 +149,8 @@ test("folders validate their path and report truncation", async () => {
 });
 
 test("saved searches tolerate a corrupt row and can change their filters", async () => {
-  const { db, raw } = createTestDatabase();
-  await raw.prepare("INSERT INTO saved_searches (name, filter_json) VALUES ('Broken', 'not json')").run();
+  const { db, raw } = await createTestDatabase();
+  await raw.query("INSERT INTO saved_searches (name, filter_json) VALUES ('Broken', '[]'::jsonb)");
   const listed = await listSavedSearches(db);
   assert.deepEqual(listed[0].filters, {});
 
@@ -160,9 +161,10 @@ test("saved searches tolerate a corrupt row and can change their filters", async
 });
 
 test("saved searches and exclusion rules enforce their caps", async () => {
-  const { db, raw } = createTestDatabase();
-  const insert = raw.prepare("INSERT INTO saved_searches (name, filter_json) VALUES (?, '{}')");
-  for (let index = 0; index < 50; index += 1) insert.run(`search-${index}`);
+  const { db, raw } = await createTestDatabase();
+  for (let index = 0; index < 50; index += 1) {
+    await raw.query("INSERT INTO saved_searches (name, filter_json) VALUES (?, '{}'::jsonb)", [`search-${index}`]);
+  }
   await assert.rejects(() => createSavedSearch(db, { name: "one too many" }), /At most 50/);
 
   for (let index = 0; index < MAX_RULES - 2; index += 1) {
@@ -173,10 +175,10 @@ test("saved searches and exclusion rules enforce their caps", async () => {
 });
 
 test("stats fall back to the recorded database size and ignore excluded rows", async () => {
-  const { db, raw } = createTestDatabase();
+  const { db, raw } = await createTestDatabase();
   await insertDocument(db, { key: "School/a.pdf", size: 100 });
   await insertDocument(db, { key: "keys/id_rsa", size: 500 });
-  await raw.prepare("UPDATE sync_state SET db_size_bytes = 4096 WHERE id = 1").run();
+  await raw.query("UPDATE sync_state SET db_size_bytes = 4096 WHERE id = 1");
 
   const stats = await catalogStats(db);
   assert.equal(stats.documents.total, 1);
@@ -186,7 +188,7 @@ test("stats fall back to the recorded database size and ignore excluded rows", a
 });
 
 test("listing reports applied tag ids and a null cursor on the last page", async () => {
-  const { db } = createTestDatabase();
+  const { db } = await createTestDatabase();
   await insertDocument(db, { key: "School/a.pdf" });
   const parent = await createTagRow(db, "finance");
   const child = await createTagRow(db, "taxes", { parentId: parent });

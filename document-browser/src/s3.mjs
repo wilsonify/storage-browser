@@ -4,7 +4,7 @@
 // GetObject (including HeadObject and ranged reads). The adapter has no write
 // method on purpose: this application must never rename, move, copy, overwrite
 // or delete an original object, so object keys stay exactly as they were
-// uploaded and organisation lives entirely in D1.
+// uploaded and organisation lives entirely in the catalogue database.
 
 import { GetObjectCommand, HeadObjectCommand, ListObjectsV2Command, S3Client } from "@aws-sdk/client-s3";
 import { createPresigner } from "./presign/index.mjs";
@@ -12,11 +12,10 @@ import { createPresigner } from "./presign/index.mjs";
 // Workers Free allows 50 subrequests per invocation; the adapter keeps a lower
 // ceiling so a paginated sync cannot push one request over the platform limit.
 export const MAX_SUBREQUESTS_PER_INVOCATION = 20;
-// One sync invocation handles 250 objects. D1 rejects bursts that consume too
-// many resources in a ten-second window ("D1 DB is overloaded"), and a
-// 1,000-object page with its chunked upserts is large enough to trigger it.
-// 250 objects means one upsert batch per invocation; a full pass over the
-// current bucket is 24 paced requests instead of six.
+// One sync invocation handles 250 objects: one S3 list page, one explicit
+// pre-count and one upsert batch, so a page stays at five database statements
+// and well inside the Workers subrequest and Hyperdrive statement budgets.
+// A full pass over the current bucket is 24 paced requests.
 export const LIST_PAGE_SIZE = 250;
 
 export class BudgetExhaustedError extends Error {

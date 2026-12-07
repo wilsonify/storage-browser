@@ -104,6 +104,70 @@ export function kindLabel(kind) {
   );
 }
 
+const TYPE_LABEL_BY_EXTENSION = {
+  pdf: "PDF",
+  png: "Image",
+  jpg: "Image",
+  jpeg: "Image",
+  gif: "Image",
+  webp: "Image",
+  bmp: "Image",
+  tif: "Image",
+  tiff: "Image",
+  svg: "Image",
+  txt: "Text",
+  log: "Text",
+  csv: "Text",
+  tsv: "Text",
+  json: "Text",
+  xml: "Text",
+  yml: "Text",
+  yaml: "Text",
+  sql: "Text",
+  py: "Text",
+  r: "Text",
+  ipynb: "Text",
+  htm: "Text",
+  html: "Text",
+  md: "Markdown",
+  markdown: "Markdown",
+  rmd: "Markdown",
+  doc: "Word",
+  docx: "Word",
+  xls: "Excel",
+  xlsx: "Excel",
+  ppt: "PowerPoint",
+  pptx: "PowerPoint",
+  zip: "Archive",
+  gz: "Archive",
+  tar: "Archive",
+  "7z": "Archive",
+  eml: "Email",
+  msg: "Email",
+};
+
+/**
+ * A short, human label for the Type column. The raw MIME string is still shown
+ * as a tooltip; printing the full Office MIME type in every row made the table
+ * noisy and hard to scan.
+ */
+export function typeLabel(extension, mimeType = "") {
+  const ext = String(extension || "").toLowerCase();
+  if (TYPE_LABEL_BY_EXTENSION[ext]) return TYPE_LABEL_BY_EXTENSION[ext];
+
+  const mime = String(mimeType || "").toLowerCase();
+  if (mime.includes("wordprocessingml") || mime === "application/msword") return "Word";
+  if (mime.includes("spreadsheetml") || mime.includes("ms-excel")) return "Excel";
+  if (mime.includes("presentationml") || mime.includes("ms-powerpoint")) return "PowerPoint";
+  if (mime === "application/pdf") return "PDF";
+  if (mime === "text/markdown") return "Markdown";
+  if (mime.startsWith("image/")) return "Image";
+  if (mime.startsWith("text/")) return "Text";
+  if (mime === "message/rfc822") return "Email";
+  if (mime === "application/zip" || mime === "application/gzip" || mime === "application/x-tar") return "Archive";
+  return kindLabel(kindOf(ext, mime));
+}
+
 export function shortPath(path, max = 64) {
   const text = String(path || "");
   if (text.length <= max) return text;

@@ -4,6 +4,8 @@
 // non-loopback hosts. The production entry never imports it.
 //
 // AWS credentials belong in .dev.vars (also gitignored), not in this file.
+// `npm run dev` starts PGlite on 127.0.0.1:55432 (scripts/dev-db.mjs) and then
+// this config, so the HYPERDRIVE local connection string is live.
 {
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "document-browser-dev",
@@ -18,12 +20,11 @@
     "binding": "ASSETS",
     "run_worker_first": true
   },
-  "d1_databases": [
+  "hyperdrive": [
     {
-      "binding": "DB",
-      "database_name": "document-browser-dev",
-      "database_id": "00000000-0000-0000-0000-000000000000",
-      "migrations_dir": "./migrations"
+      "binding": "HYPERDRIVE",
+      "id": "00000000-0000-0000-0000-000000000000",
+      "localConnectionString": "postgresql://postgres:postgres@127.0.0.1:55432/postgres"
     }
   ],
   "vars": {

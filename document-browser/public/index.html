@@ -10,6 +10,7 @@
   </head>
   <body>
     <a class="skip-link" href="#view">Skip to the document list</a>
+    <div class="route-progress" id="route-progress" aria-hidden="true"><span></span></div>
 
     <header class="app-header">
       <div class="header-inner">
@@ -24,11 +25,16 @@
             id="search-input"
             name="q"
             type="search"
-            placeholder="Search filename, path or notes — Ctrl+K"
+            placeholder="Search filename, path or notes"
             autocomplete="off"
             spellcheck="false"
+            aria-describedby="search-hint"
           />
-          <kbd aria-hidden="true">Ctrl K</kbd>
+          <span class="visually-hidden" id="search-hint"
+            >Search covers filenames, object paths, tags, correspondents, types and notes. Document contents are not indexed.</span
+          >
+          <button class="search-clear" id="search-clear" type="button" aria-label="Clear search" hidden>×</button>
+          <kbd id="search-kbd" aria-hidden="true">Ctrl K</kbd>
         </form>
 
         <p class="header-meta" id="header-status" aria-live="polite"></p>
@@ -50,11 +56,15 @@
         <div class="sidebar-foot" id="sidebar-foot"></div>
       </nav>
 
-      <main id="view" tabindex="-1" aria-live="polite"></main>
+      <main id="view" tabindex="-1" aria-busy="false"></main>
     </div>
 
+    <div class="visually-hidden" id="route-status" role="status" aria-live="polite" aria-atomic="true"></div>
     <div class="bulk-bar" id="bulk-bar" role="region" aria-label="Bulk actions" hidden></div>
-    <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+    <div class="toast" id="toast" role="status" aria-live="polite" aria-atomic="true" hidden>
+      <span class="toast-message" id="toast-message"></span>
+      <button class="toast-close" id="toast-close" type="button" aria-label="Dismiss notification">×</button>
+    </div>
     <div id="modal-root"></div>
 
     <noscript>

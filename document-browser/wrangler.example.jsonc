@@ -1,6 +1,7 @@
 // Template for the first deployment. Copy to wrangler.jsonc (gitignored), run
-// `npx wrangler d1 create document-browser`, and paste the returned database_id
-// below. Nothing account-specific is committed here, and AWS keys are Worker
+// `npx wrangler hyperdrive create document-browser --connection-string="<Neon direct URL>"`
+// and paste the returned id below. The origin password is held by Cloudflare, so
+// nothing account-specific or secret is committed here; AWS keys are Worker
 // secrets, never vars.
 {
   "$schema": "node_modules/wrangler/config-schema.json",
@@ -16,12 +17,13 @@
     "binding": "ASSETS",
     "run_worker_first": true
   },
-  "d1_databases": [
+  "hyperdrive": [
     {
-      "binding": "DB",
-      "database_name": "document-browser",
-      "database_id": "00000000-0000-0000-0000-000000000000",
-      "migrations_dir": "./migrations"
+      "binding": "HYPERDRIVE",
+      "id": "00000000-0000-0000-0000-000000000000",
+      // Only used by `wrangler dev`; the Hyperdrive binding supplies the
+      // production connection string, so no database URL is stored here.
+      "localConnectionString": "postgresql://postgres:postgres@127.0.0.1:55432/postgres"
     }
   ],
   "vars": {
@@ -32,7 +34,10 @@
     // While either Access value is empty, every route except /api/health fails
     // closed with 503. Both are public identifiers, not secrets.
     "ACCESS_TEAM_DOMAIN": "",
-    "ACCESS_AUD": ""
+    "ACCESS_AUD": "",
+    // Cutover guard: while "true", every non-GET/HEAD API call returns 503 and
+    // reads keep working. Flip it back after the PostgreSQL Worker is verified.
+    "WRITE_FREEZE": "false"
   },
   "observability": {
     "enabled": true

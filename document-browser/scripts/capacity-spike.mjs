@@ -1,34 +1,41 @@
-// Capacity spike against the real bucket, into a throwaway local SQLite database.
+// Capacity spike against the real bucket, into a throwaway local PostgreSQL.
 //
 //   node scripts/capacity-spike.mjs        (npm run spike)
 //
-// It runs the same `advanceSync` the Worker runs, one 1,000-object page per
-// call, and reports what the catalog costs: rows, pages, elapsed time per page
-// and the resulting database size. It never writes to S3 and never prints an
-// object key.
+// It runs the same `advanceSync` the Worker runs, one 250-object page per call,
+// and reports what the catalogue costs: rows, pages, elapsed time per page and
+// the resulting database size. It never writes to S3 and never prints an object
+// key.
 //
 // Credentials come from the standard AWS provider chain (environment or the
-// shared credentials file). Nothing is stored or logged. The database lives in
-// memory and is discarded when the process exits.
-
-import { DatabaseSync } from "node:sqlite";
-import { readFileSync } from "node:fs";
-import { fileURLToPath } from "node:url";
+// shared credentials file). Nothing is stored or logged. PGlite runs PostgreSQL
+// in-process and is discarded when the process exits.
+//
+// This is a sizing measurement, not a Hyperdrive measurement: statement counts
+// are counted by the adapter, and the real network/runtime gate is
+// `npm run test:e2e`.
 
 import { defaultProvider } from "@aws-sdk/credential-provider-node";
+import { PGlite } from "@electric-sql/pglite";
+import { createPgConfig } from "@electric-sql/pglite/node-postgres";
+import pg from "pg";
 
 import { advanceSync } from "../src/sync.mjs";
+import { createDb } from "../src/db.mjs";
 import { S3Adapter } from "../src/s3.mjs";
 import { isExcludedKey } from "../src/exclusions.mjs";
-import { createD1 } from "../test/helpers.mjs";
+import { loadMigrations } from "./migrate.mjs";
 
 const BUCKET = process.env.DOCUMENT_BROWSER_BUCKET || "064592191516-docs";
 const REGION = process.env.AWS_REGION || "us-east-1";
-const migration = readFileSync(fileURLToPath(new URL("../migrations/0001_init.sql", import.meta.url)), "utf8");
-
-const raw = new DatabaseSync(":memory:");
-raw.exec("PRAGMA foreign_keys = ON");
-raw.exec(migration);
+const pglite = new PGlite();
+await pglite.waitReady;
+const client = new pg.Client(createPgConfig({ db: pglite }));
+await client.connect();
+// Through the same connection the measurement uses: `pg` connects to a named
+// database, which is not the PGlite instance's default one.
+for (const file of loadMigrations()) await client.query(file.sql);
+const db = createDb({ clientFactory: async () => client });
 
 // The Worker deliberately refuses to fall back to an ambient credential chain,
 // so the spike resolves the operator's own credentials here and hands them in.
@@ -39,7 +46,6 @@ if (!credentials?.accessKeyId || !credentials?.secretAccessKey) {
   process.exit(1);
 }
 
-const db = createD1(raw);
 const s3 = new S3Adapter({
   DOCUMENT_BROWSER_BUCKET: BUCKET,
   ALLOWED_BUCKETS: BUCKET,
@@ -49,12 +55,13 @@ const s3 = new S3Adapter({
   ...(credentials.sessionToken ? { AWS_SESSION_TOKEN: credentials.sessionToken } : {}),
 });
 
-function databaseSize() {
-  return raw.prepare("SELECT page_count * page_size AS bytes FROM pragma_page_count(), pragma_page_size()").get().bytes;
+async function databaseSize() {
+  const row = await db.one("SELECT pg_database_size(current_database())::bigint AS size");
+  return Number(row?.size ?? 0);
 }
 
 const startedAt = Date.now();
-const sizeBefore = databaseSize();
+const sizeBefore = await databaseSize();
 const pages = [];
 let finished = false;
 let last = null;
@@ -70,15 +77,13 @@ while (!finished) {
 }
 
 const elapsedMs = Date.now() - startedAt;
-const sizeAfter = databaseSize();
-const totals = raw
-  .prepare("SELECT COUNT(*) AS documents, COALESCE(SUM(size_bytes), 0) AS bytes FROM documents")
-  .get();
+const sizeAfter = await databaseSize();
+const totals = await db.one("SELECT COUNT(*)::int AS documents, COALESCE(SUM(size_bytes), 0)::bigint AS bytes FROM documents");
 
 // A second read-only pass explains the excluded count without printing keys: a
 // bucket can contain a whole repository, and ".git" then hides thousands of
 // objects. Only per-rule counts leave this process.
-const rules = raw.prepare("SELECT kind, pattern, pattern_norm FROM exclusion_rules ORDER BY id").all();
+const rules = await db.many("SELECT kind, pattern, pattern_norm FROM exclusion_rules ORDER BY id");
 const excludedByRule = Object.fromEntries(rules.map((rule) => [`${rule.kind}:${rule.pattern}`, 0]));
 let token = null;
 let classified = 0;
@@ -102,7 +107,7 @@ const summary = {
   excludedByRule,
   excludedVerified: classified,
   catalogued: totals.documents,
-  objectBytes: totals.bytes,
+  objectBytes: Number(totals.bytes),
   missing: last.sync.objectsMissing,
   pages: pages.length,
   elapsedMs,
@@ -110,13 +115,21 @@ const summary = {
   databaseSizeBeforeBytes: sizeBefore,
   databaseSizeAfterBytes: sizeAfter,
   bytesPerDocument: Math.round(sizeAfter / Math.max(1, totals.documents)),
+  statementModel: {
+    perSyncPage: "5 (state, page, pre-count, upsert, state)",
+    perListingBoot: "9",
+    listingBootEquivalentsPerDay: 11_000,
+  },
   limits: {
-    d1DatabaseBytes: 500 * 1024 * 1024,
-    d1RowsWrittenPerDay: 100_000,
-    d1QueriesPerInvocation: 50,
-    workersSubrequestsPerInvocation: 50,
+    hyperdriveStatementsPerDay: 100_000,
+    neonComputeHoursPerProjectMonth: 100,
+    neonStorageBytes: 1 * 1024 * 1024 * 1024,
+    neonEgressBytes: 5 * 1024 * 1024 * 1024,
   },
   pagesDetail: pages,
 };
 
 console.log(JSON.stringify(summary, null, 2));
+
+await client.end();
+await pglite.close();

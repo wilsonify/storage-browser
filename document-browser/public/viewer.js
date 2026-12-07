@@ -24,6 +24,8 @@ function button(label, title, onClick) {
 function statusLine(text) {
   const line = document.createElement("p");
   line.className = "viewer-status";
+  line.setAttribute("role", "status");
+  line.setAttribute("aria-live", "polite");
   line.textContent = text;
   return line;
 }
@@ -55,6 +57,7 @@ export async function mountPdfViewer(host, { documentId, onDownload, onStatus = 
   const pageCount = document.createElement("span");
   pageCount.className = "small muted";
 
+  const fit = button("Fit", "Fit page width", () => void fitWidth());
   const zoomOut = button("−", "Zoom out", () => setScale(scale - SCALE_STEP));
   const zoomIn = button("+", "Zoom in", () => setScale(scale + SCALE_STEP));
   const zoomLabel = document.createElement("span");
@@ -76,13 +79,28 @@ export async function mountPdfViewer(host, { documentId, onDownload, onStatus = 
   searchButton.textContent = "Find";
   searchForm.append(searchInput, searchButton);
 
-  const download = button("Download", "Download the original file", () => onDownload?.());
+  const download = button("Download", "Download the original file", async () => {
+    if (download.disabled) return;
+    const idle = download.textContent;
+    download.disabled = true;
+    download.setAttribute("aria-busy", "true");
+    download.textContent = "Preparing…";
+    try {
+      await onDownload?.();
+    } catch {
+      // The application reports download errors; the button must still recover.
+    } finally {
+      download.disabled = false;
+      download.removeAttribute("aria-busy");
+      download.textContent = idle;
+    }
+  });
   download.className = "small";
 
   const spacer = document.createElement("span");
   spacer.className = "spacer";
 
-  toolbar.append(prev, pageInput, pageCount, next, zoomOut, zoomLabel, zoomIn, rotate, searchForm, spacer, download);
+  toolbar.append(prev, pageInput, pageCount, next, fit, zoomOut, zoomLabel, zoomIn, rotate, searchForm, spacer, download);
 
   const hits = document.createElement("div");
   hits.className = "search-hits";
@@ -111,8 +129,13 @@ export async function mountPdfViewer(host, { documentId, onDownload, onStatus = 
   const status = statusLine("Loading PDF…");
 
   const root = document.createElement("div");
+  root.tabIndex = 0;
+  root.setAttribute("role", "region");
+  root.setAttribute("aria-label", "PDF viewer");
   root.append(toolbar, hits, body, status);
   host.append(root);
+
+  stage.addEventListener("pointerdown", () => root.focus({ preventScroll: true }));
 
   let pdfjs = null;
   let pdf = null;
@@ -123,7 +146,9 @@ export async function mountPdfViewer(host, { documentId, onDownload, onStatus = 
   let destroyed = false;
   let searchTerm = "";
   let searchMatches = [];
+  let searching = false;
   let pageTextCache = new Map();
+  let thumbObserver = null;
 
   function updateControls() {
     const total = pdf?.numPages ?? 0;
@@ -179,6 +204,12 @@ export async function mountPdfViewer(host, { documentId, onDownload, onStatus = 
     status.textContent = failureText(error);
     updateControls();
     onStatus({ error: true });
+  }
+
+  function markActiveThumbnail() {
+    for (const thumb of thumbStrip.querySelectorAll(".thumb")) {
+      thumb.setAttribute("aria-current", thumb.dataset.page === String(pageNumber) ? "true" : "false");
+    }
   }
 
   async function render() {
@@ -242,7 +273,8 @@ export async function mountPdfViewer(host, { documentId, onDownload, onStatus = 
       // page that already painted successfully.
     }
     updateControls();
-    status.textContent = `Page ${pageNumber} of ${pdf.numPages}`;
+    markActiveThumbnail();
+    status.textContent = pdf.numPages > 1 ? `Page ${pageNumber} of ${pdf.numPages} · use ← → to change pages` : `Page 1 of 1`;
     onStatus({ page: pageNumber, pages: pdf.numPages });
   }
 
@@ -264,48 +296,117 @@ export async function mountPdfViewer(host, { documentId, onDownload, onStatus = 
     if (pdf) await render();
   }
 
-  async function buildThumbnails() {
-    if (!pdf) return;
-    const total = Math.min(pdf.numPages, MAX_THUMBNAILS);
-    for (let index = 1; index <= total; index += 1) {
-      if (destroyed) return;
-      try {
-        const page = await pdf.getPage(index);
-        const viewport = page.getViewport({ scale: 0.18, rotation: 0 });
-        const thumbCanvas = document.createElement("canvas");
-        const ratio = Math.min(2, window.devicePixelRatio || 1);
-        thumbCanvas.width = Math.floor(viewport.width * ratio);
-        thumbCanvas.height = Math.floor(viewport.height * ratio);
-        const context = thumbCanvas.getContext("2d", { alpha: false });
-        context.fillStyle = "#ffffff";
-        context.fillRect(0, 0, thumbCanvas.width, thumbCanvas.height);
-        await page.render({ canvasContext: context, viewport, transform: [ratio, 0, 0, ratio, 0, 0] }).promise;
-
-        const thumb = document.createElement("button");
-        thumb.type = "button";
-        thumb.className = "thumb";
-        thumb.title = `Page ${index}`;
-        thumb.setAttribute("aria-label", `Go to page ${index}`);
-        thumb.setAttribute("aria-current", index === pageNumber ? "true" : "false");
-        thumb.dataset.page = String(index);
-        thumb.append(thumbCanvas);
-        thumb.addEventListener("click", () => {
-          void goTo(index);
-          for (const other of thumbStrip.querySelectorAll(".thumb")) other.setAttribute("aria-current", "false");
-          thumb.setAttribute("aria-current", "true");
-        });
-        thumbStrip.append(thumb);
-      } catch {
-        // One damaged page (bad /Pages tree, undecodable image) must not abort
-        // the rest of the thumbnail strip.
-        continue;
-      }
+  async function fitWidth() {
+    if (!pdf || destroyed) return;
+    try {
+      scale = fitInitialScale(await pdf.getPage(pageNumber));
+      await render();
+    } catch (error) {
+      renderFailure(error);
     }
   }
 
-  function markActiveThumbnail() {
-    for (const thumb of thumbStrip.querySelectorAll(".thumb")) {
-      thumb.setAttribute("aria-current", thumb.dataset.page === String(pageNumber) ? "true" : "false");
+  root.addEventListener("keydown", (event) => {
+    if (event.ctrlKey || event.metaKey || event.altKey) return;
+    const tag = event.target?.tagName;
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || event.target?.isContentEditable) return;
+
+    let handled = true;
+    if (event.key === "ArrowLeft" || event.key === "PageUp") void goTo(pageNumber - 1);
+    else if (event.key === "ArrowRight" || event.key === "PageDown") void goTo(pageNumber + 1);
+    else if (event.key === "+" || event.key === "=") void setScale(scale + SCALE_STEP);
+    else if (event.key === "-" || event.key === "_") void setScale(scale - SCALE_STEP);
+    else if (event.key === "0") void fitWidth();
+    else handled = false;
+    if (handled) event.preventDefault();
+  });
+
+  function makeThumb(index) {
+    const thumb = document.createElement("button");
+    thumb.type = "button";
+    thumb.className = "thumb is-loading";
+    thumb.title = `Page ${index}`;
+    thumb.setAttribute("aria-label", `Go to page ${index}`);
+    thumb.setAttribute("aria-current", index === pageNumber ? "true" : "false");
+    thumb.dataset.page = String(index);
+
+    // Reserve the thumbnail's space before the page renders, so the strip does
+    // not jump around as lazy images arrive.
+    const placeholder = document.createElement("canvas");
+    placeholder.width = 100;
+    placeholder.height = 130;
+    const context = placeholder.getContext("2d");
+    if (context) {
+      context.fillStyle = "#f2f3ec";
+      context.fillRect(0, 0, placeholder.width, placeholder.height);
+    }
+    thumb.append(placeholder);
+
+    thumb.addEventListener("click", () => {
+      void goTo(index);
+      markActiveThumbnail();
+    });
+    return thumb;
+  }
+
+  async function renderThumb(thumb, index) {
+    if (!pdf || destroyed || thumb.dataset.loaded) return;
+    thumb.dataset.loaded = "1";
+    try {
+      const page = await pdf.getPage(index);
+      const viewport = page.getViewport({ scale: 0.18, rotation: 0 });
+      const thumbCanvas = document.createElement("canvas");
+      const ratio = Math.min(2, window.devicePixelRatio || 1);
+      thumbCanvas.width = Math.floor(viewport.width * ratio);
+      thumbCanvas.height = Math.floor(viewport.height * ratio);
+      const context = thumbCanvas.getContext("2d", { alpha: false });
+      if (!context) throw new Error("Canvas 2D is unavailable");
+      context.fillStyle = "#ffffff";
+      context.fillRect(0, 0, thumbCanvas.width, thumbCanvas.height);
+      await page.render({ canvasContext: context, viewport, transform: [ratio, 0, 0, ratio, 0, 0] }).promise;
+      if (destroyed) return;
+      thumb.replaceChildren(thumbCanvas);
+      thumb.classList.remove("is-loading");
+    } catch {
+      // One damaged page (bad /Pages tree, undecodable image) must not abort
+      // the rest of the thumbnail strip.
+      if (destroyed) return;
+      thumb.classList.remove("is-loading");
+      thumb.classList.add("thumb-error");
+      thumb.title = `Page ${index} could not be previewed`;
+    }
+  }
+
+  async function buildThumbnails() {
+    if (!pdf) return;
+    const total = Math.min(pdf.numPages, MAX_THUMBNAILS);
+
+    if (typeof IntersectionObserver !== "function") {
+      for (let index = 1; index <= total; index += 1) {
+        if (destroyed) return;
+        const thumb = makeThumb(index);
+        thumbStrip.append(thumb);
+        await renderThumb(thumb, index);
+      }
+      return;
+    }
+
+    thumbObserver = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (!entry.isIntersecting) continue;
+          const thumb = entry.target;
+          thumbObserver?.unobserve(thumb);
+          void renderThumb(thumb, Number(thumb.dataset.page));
+        }
+      },
+      { root: thumbStrip, rootMargin: "300px 0px" },
+    );
+
+    for (let index = 1; index <= total; index += 1) {
+      const thumb = makeThumb(index);
+      thumbStrip.append(thumb);
+      thumbObserver.observe(thumb);
     }
   }
 
@@ -319,6 +420,7 @@ export async function mountPdfViewer(host, { documentId, onDownload, onStatus = 
   }
 
   async function runSearch(term) {
+    if (searching) return;
     const query = term.trim();
     searchTerm = query;
     hits.replaceChildren();
@@ -332,35 +434,44 @@ export async function mountPdfViewer(host, { documentId, onDownload, onStatus = 
       return;
     }
 
+    searching = true;
+    searchButton.disabled = true;
+    searchButton.textContent = "Finding…";
     status.textContent = "Searching the document…";
     const needle = query.toLowerCase();
     const found = [];
 
-    for (let index = 1; index <= pdf.numPages; index += 1) {
-      if (destroyed) return;
-      let text;
-      try {
-        text = await pageText(index);
-      } catch {
-        // A malformed page cannot be searched; keep looking at the others.
-        continue;
+    try {
+      for (let index = 1; index <= pdf.numPages; index += 1) {
+        if (destroyed) return;
+        let text;
+        try {
+          text = await pageText(index);
+        } catch {
+          // A malformed page cannot be searched; keep looking at the others.
+          continue;
+        }
+        const lower = text.toLowerCase();
+        let at = lower.indexOf(needle);
+        let count = 0;
+        const firstAt = at;
+        while (at !== -1 && count < 50) {
+          count += 1;
+          at = lower.indexOf(needle, at + needle.length);
+        }
+        if (count > 0) {
+          const start = Math.max(0, firstAt - 40);
+          found.push({
+            page: index,
+            count,
+            snippet: `${start > 0 ? "…" : ""}${text.slice(start, start + 110).replace(/\s+/g, " ").trim()}…`,
+          });
+        }
       }
-      const lower = text.toLowerCase();
-      let at = lower.indexOf(needle);
-      let count = 0;
-      let firstAt = at;
-      while (at !== -1 && count < 50) {
-        count += 1;
-        at = lower.indexOf(needle, at + needle.length);
-      }
-      if (count > 0) {
-        const start = Math.max(0, firstAt - 40);
-        found.push({
-          page: index,
-          count,
-          snippet: `${start > 0 ? "…" : ""}${text.slice(start, start + 110).replace(/\s+/g, " ").trim()}…`,
-        });
-      }
+    } finally {
+      searching = false;
+      searchButton.disabled = false;
+      searchButton.textContent = "Find";
     }
 
     searchMatches = found;
@@ -388,9 +499,9 @@ export async function mountPdfViewer(host, { documentId, onDownload, onStatus = 
       hits.append(hit);
     }
 
-    status.textContent = `${found.length} page${found.length === 1 ? "" : "s"} match “${query}”.`;
     await goTo(found[0].page);
     markActiveThumbnail();
+    status.textContent = `${found.length} page${found.length === 1 ? "" : "s"} match “${query}”.`;
   }
 
   searchForm.addEventListener("submit", (event) => {
@@ -425,6 +536,8 @@ export async function mountPdfViewer(host, { documentId, onDownload, onStatus = 
   return {
     destroy() {
       destroyed = true;
+      thumbObserver?.disconnect();
+      thumbObserver = null;
       if (renderTask) {
         try {
           renderTask.cancel();

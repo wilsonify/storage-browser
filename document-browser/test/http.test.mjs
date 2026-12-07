@@ -129,7 +129,9 @@ test("errors map to statuses without leaking internals", async () => {
   assert.equal(invalidKey.error, "invalid_request");
   assert.equal(invalidKey.message, "Invalid key: ../x");
 
-  const busy = await errorResponse(new Error("D1_ERROR: D1 DB is overloaded. Too many resources consumed within a 10 second window."));
+  // src/db.mjs translates 40001/40P01 into this name; the mapper must not need a
+  // driver message to recognise a retryable conflict.
+  const busy = await errorResponse(Object.assign(new Error("could not serialize access"), { name: "DatabaseBusyError" }));
   assert.equal(busy.status, 503);
   assert.equal(busy.headers.get("retry-after"), "2");
   assert.equal((await busy.json()).error, "database_busy");

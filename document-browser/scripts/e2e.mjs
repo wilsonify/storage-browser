@@ -1,11 +1,13 @@
-// End-to-end check: the real Worker in workerd, a real local D1, and a local
-// mock S3 that verifies SigV4.
+// End-to-end check: the real Worker in workerd, a real PostgreSQL engine behind
+// the Hyperdrive binding, and a local mock S3 that verifies SigV4.
 //
 //   node scripts/e2e.mjs        (npm run test:e2e)
 //
 // What is real here:
 //   * wrangler dev runs the Worker in workerd (the same code path as a deploy)
-//   * D1 is the local SQLite D1 with the committed migrations applied
+//   * PGlite runs PostgreSQL in-process and serves it over a loopback wire socket;
+//     the Worker reaches it through the Hyperdrive binding's
+//     `localConnectionString`, using the production `pg` client and statements
 //   * the Worker talks to S3 over HTTP with the AWS SDK, header-signed
 //   * the download URL is fetched and its presigned signature is verified by the
 //     mock, which recomputes it with node:crypto
@@ -21,11 +23,15 @@
 // The run is deterministic and needs no credentials, account or network.
 
 import { spawn } from "node:child_process";
-import { mkdirSync, openSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, openSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { PGlite } from "@electric-sql/pglite";
+import { PGLiteSocketServer } from "@electric-sql/pglite-socket";
+
+import { loadMigrations } from "./migrate.mjs";
 import { MOCK_ACCESS_KEY_ID, MOCK_SECRET_ACCESS_KEY, startMockS3 } from "./mock-s3.mjs";
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -84,17 +90,6 @@ async function waitForHealth(base, child, timeoutMs = 120_000) {
   throw new Error("wrangler dev did not become ready");
 }
 
-function run(args, label) {
-  return new Promise((resolve) => {
-    const child = spawn(process.execPath, [WRANGLER, ...args], { cwd: ROOT, stdio: ["ignore", "pipe", "pipe"] });
-    let output = "";
-    child.stdout.on("data", (chunk) => (output += chunk));
-    child.stderr.on("data", (chunk) => (output += chunk));
-    child.once("exit", (code) => resolve({ code, output }));
-    child.once("error", (error) => resolve({ code: 1, output: `${label}: ${error.message}` }));
-  });
-}
-
 function stopChild(child) {
   if (!child || child.exitCode !== null) return Promise.resolve();
   return new Promise((resolve) => {
@@ -123,6 +118,8 @@ function check(name, condition, detail = "") {
   }
 }
 
+let PGLITE_URL = "";
+
 function configFor({ port, production }) {
   return {
     name: production ? "document-browser-e2e-production" : "document-browser-e2e",
@@ -131,12 +128,11 @@ function configFor({ port, production }) {
     compatibility_flags: ["nodejs_compat"],
     alias: { "@aws-sdk/xml-builder": "@aws-sdk/xml-builder/dist-cjs/index.js" },
     assets: { directory: "./public", binding: "ASSETS", run_worker_first: true },
-    d1_databases: [
+    hyperdrive: [
       {
-        binding: "DB",
-        database_name: "document-browser-e2e",
-        database_id: "00000000-0000-0000-0000-000000000000",
-        migrations_dir: "./migrations",
+        binding: "HYPERDRIVE",
+        id: "00000000-0000-0000-0000-000000000000",
+        localConnectionString: PGLITE_URL,
       },
     ],
     vars: {
@@ -158,19 +154,26 @@ const mock = await startMockS3({ bucket: BUCKET, objects, pageSize: MOCK_PAGE_SI
 const port = await freePort();
 const base = `http://127.0.0.1:${port}`;
 
+// A fresh PostgreSQL engine per run: the migration and the sync both need to
+// start from an empty database for the counts below to mean anything. PGlite
+// runs the real engine in-process and serves it over the loopback wire protocol,
+// which `wrangler dev` reaches through the Hyperdrive local connection string.
+const pglite = new PGlite();
+await pglite.waitReady;
+for (const file of loadMigrations()) await pglite.exec(file.sql);
+const socket = new PGLiteSocketServer({ db: pglite, port: await freePort(), host: "127.0.0.1", maxConnections: 10 });
+try {
+  await socket.start();
+} catch (error) {
+  // The harness proper has not started yet; release the mock before surfacing it.
+  await mock.close();
+  await pglite.close();
+  throw error;
+}
+PGLITE_URL = `postgresql://postgres:postgres@${socket.getServerConn()}/postgres`;
+
 mkdirSync(LOG_DIR, { recursive: true });
 writeFileSync(CONFIG, `${JSON.stringify(configFor({ port }), null, 2)}\n`);
-
-// A fresh local D1 per run: the migration and the sync both need to start from
-// an empty database for the counts below to mean anything.
-rmSync(join(ROOT, ".wrangler", "state"), { recursive: true, force: true });
-const migration = await run(["d1", "migrations", "apply", "document-browser-e2e", "--local", "--config", CONFIG], "migrations");
-if (migration.code !== 0) {
-  console.error("e2e: applying migrations failed");
-  console.error(migration.output);
-  await mock.close();
-  process.exit(1);
-}
 
 const logFd = openSync(join(LOG_DIR, "wrangler.log"), "w");
 const wrangler = spawn(
@@ -379,6 +382,8 @@ try {
 } finally {
   await stopChild(wrangler);
   await mock.close();
+  await socket.stop();
+  await pglite.close();
 }
 
 const total = passes + failures.length;

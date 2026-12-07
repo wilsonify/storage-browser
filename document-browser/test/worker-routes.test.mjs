@@ -10,10 +10,10 @@ import { authenticatedAs, baseEnv, createMemoryS3, createTestDatabase, insertDoc
 const ORIGIN = "https://document-browser.example.com";
 
 async function setup() {
-  const { db, raw } = createTestDatabase();
+  const { db, raw } = await createTestDatabase();
   const s3 = createMemoryS3({ objects: [s3Object("School/a.pdf"), s3Object("Taxes/b.docx")] });
-  const env = baseEnv({ DB: db });
-  const handler = createHandler({ authenticate: authenticatedAs(), createAdapter: () => s3 });
+  const env = baseEnv();
+  const handler = createHandler({ authenticate: authenticatedAs(), createAdapter: () => s3, createDatabase: () => db });
   const call = (path, { method = "GET", body } = {}) =>
     handler.fetch(
       new Request(`${ORIGIN}${path}`, {

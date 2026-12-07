@@ -5,7 +5,7 @@
 // modules reach the production bundle.
 
 import { spawn } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { gzipSync } from "node:zlib";
@@ -20,6 +20,12 @@ console.log(
     ? "check:deploy: validating the local wrangler.jsonc."
     : "check:deploy: wrangler.jsonc not found; validating the committed wrangler.example.jsonc.",
 );
+
+if (hasLocalConfig && /"id"\s*:\s*"00000000-0000-0000-0000-000000000000"/.test(readFileSync(localConfig, "utf8"))) {
+  console.warn(
+    "check:deploy: WARNING the Hyperdrive id is the placeholder: a deploy would serve 503 database_not_configured on every API route. Create the config and paste its id first.",
+  );
+}
 
 const wranglerEntry = join(root, "node_modules", "wrangler", "bin", "wrangler.js");
 
@@ -44,9 +50,30 @@ child.on("close", (code) => {
   }
 
   const source = readFileSync(bundlePath, "utf8");
-  const leaked = ["dev-entry.mjs", "mock-s3.mjs", "scripts/e2e.mjs"].filter((marker) => source.includes(marker));
+  const leaked = ["dev-entry.mjs", "mock-s3.mjs", "scripts/e2e.mjs", "hyperdrive-harness.mjs"].filter((marker) => source.includes(marker));
   if (leaked.length) {
     console.error(`check:deploy: development-only code reached the production bundle: ${leaked.join(", ")}`);
+    process.exit(1);
+  }
+
+  // Cutover gate 5: the production path must not speak D1. The source scan also
+  // catches a file the bundler tree-shook out, which the bundle alone would hide.
+  const d1Markers = ["d1_databases", "D1Database"];
+  const d1InBundle = d1Markers.filter((marker) => source.includes(marker));
+  const d1InSource = [];
+  const walk = (directory) => {
+    for (const entry of readdirSync(directory, { withFileTypes: true })) {
+      const fullPath = join(directory, entry.name);
+      if (entry.isDirectory()) walk(fullPath);
+      else if (entry.name.endsWith(".mjs")) {
+        const text = readFileSync(fullPath, "utf8");
+        if (/\.prepare\s*\(|D1Database|d1_databases/.test(text)) d1InSource.push(fullPath);
+      }
+    }
+  };
+  walk(join(root, "src"));
+  if (d1InBundle.length || d1InSource.length) {
+    console.error(`check:deploy: D1 usage found (bundle: ${d1InBundle.join(", ") || "none"}; source: ${d1InSource.join(", ") || "none"})`);
     process.exit(1);
   }
 

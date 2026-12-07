@@ -36,13 +36,14 @@ export const CONTENT_SECURITY_POLICY = [
 ].join("; ");
 
 /**
- * D1 rejects bursts that consume too many resources in a ten-second window.
- * The sync client understands this specific failure and retries with backoff,
- * so it must not fall through to the opaque 500 path.
+ * A serialization failure or deadlock is retryable, and the sync client
+ * understands the specific `database_busy` response. It must not fall through
+ * to the opaque 500 path.
  */
 export function isDatabaseBusy(error) {
-  const message = error instanceof Error ? error.message : String(error?.message || "");
-  return /D1 DB is overloaded|Too many resources consumed/i.test(message);
+  // src/db.mjs translates 40001/40P01 into DatabaseBusyError, so the adapter's
+  // name is the whole contract; no driver message is matched here.
+  return error?.name === "DatabaseBusyError";
 }
 
 export function json(data, status = 200, extraHeaders = {}) {
@@ -197,8 +198,21 @@ export function rangeNotSatisfiable(size) {
  */
 export function errorResponse(error) {
   if (error instanceof ValidationError) return json({ error: "invalid_request", message: error.message }, 400);
+  if (error?.name === "DatabaseNotConfiguredError") {
+    return json({ error: "database_not_configured", message: "The catalogue database is not configured." }, 503);
+  }
+  if (error?.name === "DatabaseUnavailableError") {
+    return json(
+      { error: "database_unavailable", message: "The catalogue database is unavailable; retry in a moment." },
+      503,
+      { "Retry-After": String(error.retryAfterSeconds || 5) },
+    );
+  }
   if (isDatabaseBusy(error)) {
     return json({ error: "database_busy", message: "The catalog database is busy; retry in a moment." }, 503, { "Retry-After": "2" });
+  }
+  if (error?.code === "23505") {
+    return json({ error: "conflict", message: "A record with that value already exists." }, 409);
   }
   // Uniqueness conflicts raised by the catalog carry their own status.
   if (error?.status === 409) return json({ error: "conflict", message: String(error.message).slice(0, MAX_LOG_MESSAGE) }, 409);

@@ -1,235 +1,313 @@
-# Document Browser: architecture
+# Architecture
 
-How the Worker, D1, S3 and the browser fit together, and why each unusual choice
-was made. Security properties are in [SECURITY.md](SECURITY.md); deployment in
-[OPERATIONS.md](OPERATIONS.md).
+How the Worker, PostgreSQL, S3 and the browser fit together, and why each unusual
+choice is the way it is. The catalogue moved from D1 to Neon PostgreSQL behind
+Cloudflare Hyperdrive; the API, the frontend and the read-only S3 boundary did not
+change.
 
-## Request flow
+## Topology
 
 ```
-Browser ──► Cloudflare Access ──► Worker (src/worker.mjs)
-                                    │
-                                    ├─ OPTIONS            → 204, no CORS grant
-                                    ├─ GET /api/health    → public {ok:true}
-                                    ├─ /api/*             → verify JWT → handleApi
-                                    └─ anything else      → verify JWT → ASSETS
+                     Cloudflare Access (JWT)
+                             │
+  browser ──HTTPS──► Worker (workerd, Free plan)
+                             │            │
+                  HYPERDRIVE │            │ SigV4 (read-only)
+                             ▼            ▼
+                    Hyperdrive pool    S3 bucket 064592191516-docs
+                             │            (ListObjectsV2, GetObject)
+                             ▼
+                    Neon PostgreSQL 19
+                    (separate project, 0.25–2 CU, 300 s suspend)
 ```
 
-Authentication runs **before** routing and before the assets binding, so an
-unauthenticated request never reaches D1, S3 or the UI. The S3 adapter is created
-lazily per request: a route that only reads D1 never constructs an S3 client.
+- **Worker** — `src/worker.mjs`. Verifies Access, routes `/api/*`, serves
+  `public/` through the `ASSETS` binding after authentication, applies security
+  headers to every response.
+- **Hyperdrive** — owns the TCP pool, TLS and the connection string. The Worker
+  holds exactly one `pg` `Client` per API request and closes it in a `finally`.
+- **Neon** — one project per application so compute metering, suspension and
+  replacement are independent of HatShop.
+- **S3** — read-only. The app never writes an object, a tag or a lifecycle rule.
 
-`public/` is served through the Worker (`run_worker_first`), so the shell and its
-modules are protected even though they are static files. A typed route such as
-`/documents/12` falls back to `index.html` because the UI uses hash routing.
+## Request lifecycle
 
-## Source map
+1. `OPTIONS` → 204, no CORS grant (same-origin only).
+2. `GET /api/health` → public `{ok:true}`. It authenticates nothing and touches
+   neither S3 nor the database.
+3. Any other `/api/*` → Access JWT verified **first**. An unauthenticated request
+   never constructs an S3 client or a database client.
+4. Everything else → Access JWT verified, then the asset binding. A path without a
+   dot that 404s is served the SPA shell (hash routing).
 
-| Module | Responsibility |
-| --- | --- |
-| `src/worker.mjs` | Auth-first routing, security headers, asset serving, error boundary |
-| `src/dev-entry.mjs` | Loopback-only development caller; never reachable in production |
-| `src/auth.mjs` | Access JWT verification (RS256, issuer, audience, exp/nbf, key cache) |
-| `src/api.mjs` | The v1 API surface; validation and response shaping |
-| `src/catalog.mjs` | Every D1 statement: documents, tags, taxonomy, notes, saved searches, exclusions, stats |
-| `src/filters.mjs` | Filter parsing, SQL WHERE/ORDER compilation, keyset cursors |
-| `src/exclusions.mjs` | Rule validation, JavaScript matcher, SQL predicate |
-| `src/sync.mjs` | One-page sync state machine and failed-pass recording |
-| `src/s3.mjs` | Read-only S3 adapter, validators, subrequest budget |
-| `src/presign/` | WebCrypto SigV4 presigner, virtual-hosted and path-style |
-| `src/http.mjs` | JSON responses, body ceiling, validators, error mapping, Range parser |
-| `src/normalize.mjs` | Extension, MIME, preview kind, inline safety, Content-Disposition |
+Inside the authenticated API branch, both handles are lazy per request:
 
-Frontend modules: `public/api.js` (fetch wrapper), `public/app.js` (views, bulk
-bar, modals, settings), `public/viewer.js` (PDF.js), `public/format.js`,
-`public/markdown.js` (escaped rendering), `public/styles.css`.
+```js
+const getS3 = () => (adapter ||= createAdapter(env));
+const getDb = () => (database ||= createDatabase(env));
+```
 
-## D1 schema
+A route that only reads the catalogue never builds an S3 client; a route that never
+queries (health, freeze rejections) never opens a connection. Whatever the outcome,
+the database handle is closed and one structured line is logged when it was opened:
 
-`migrations/0001_init.sql` is the only migration. It creates:
+```json
+{"event":"db_request","route":"/api/documents","method":"GET","statements":3,"dbMs":12,"status":200}
+```
 
-| Table | Key points |
-| --- | --- |
-| `documents` | `UNIQUE(bucket, object_key)`; normalised filename/key; `folder` with trailing slash; `status` catalogued/missing; `generation`; `reviewed_at`; `updated_by` |
-| `tags` | self-FK `parent_id ON DELETE SET NULL`; `name_norm` unique |
-| `document_tags` | PK `(document_id, tag_id)`, both cascade, index on `tag_id` |
-| `correspondents`, `document_types` | `name_norm` unique |
-| `notes` | FK to documents, cascade; `body_norm` for search; index on `document_id` |
-| `saved_searches` | name plus validated filter JSON |
-| `exclusion_rules` | kind `prefix`/`segment`/`suffix`, `pattern`, `pattern_norm`, note; unique `(kind, pattern_norm)` |
-| `sync_state` | singleton row `id = 1`: status, cursor, generation, counters, error, `db_size_bytes` |
+Above 25 statements the same request also emits `db_statement_budget`. The line
+carries no SQL, parameter, object key, host or user.
 
-The migration seeds the two default exclusion rules (`.git` segment, `keys/`
-prefix). Indexes cover every listing sort column and both foreign keys used in
-filters.
+## Connection model (`src/db.mjs`, `src/pg.mjs`)
 
-Sizes come from D1's `meta.size_after` on writes; `PRAGMA page_count` is not
-available in D1, so the catalogue records the size the platform reports.
+- **One client per request.** Hyperdrive is the pool; a driver pool or a module
+  global in the Worker would hold stale sockets across isolates and hide leaks.
+- **Config.** `createPgConfig(env.HYPERDRIVE)` returns `{connectionString,
+  application_name, host, max: 1}`. `host` is parsed only for diagnostics; it is
+  never used to build a connection, so a malformed string fails as
+  `database_not_configured` instead of dialling somewhere unexpected.
+- **Cold start.** Neon free suspends compute after five idle minutes. A connection
+  refused with a network/unavailable code is retried once after 250 ms.
+- **Placeholders.** Application SQL is written with `?` and renumbered to `$n` in
+  one place. No statement contains a literal `?` (no `jsonb ?` operator), so the
+  translation cannot corrupt SQL.
+- **Type parsers.** `int8` → `Number` (byte counts, `pg_database_size`),
+  `date` → `YYYY-MM-DD` string (a Date would shift the day), `timestamptz` stays a
+  Date and becomes ISO at the API boundary.
+- **Transactions.** `db.transaction(fn)` issues `BEGIN`/`COMMIT` on the same
+  connection and retries **once** on `40001`/`40P01` (serialization failure or
+  deadlock). Every transaction in this app is safe to replay: none observes
+  outside state.
+- **Timeouts.** `statement_timeout` is 30 s, `connectionTimeoutMillis` 10 s.
+- **Errors.** Driver errors are translated once: unavailable codes → 503
+  `database_unavailable`; busy codes → 503 `database_busy` (sync retries these
+  with backoff); `23505` → 409 `conflict`; everything else → 500 with no driver
+  detail. `database_not_configured` covers a missing binding.
 
-## Sync state machine
+## Schema (`migrations/postgres/0001_init.sql`)
 
-`advanceSync` does exactly one `ListObjectsV2` page (`MaxKeys: 250`, no
-delimiter) per request. The size is set by D1, not S3: a 1,000-object page writes
-enough in a few seconds to trip D1's ten-second resource window, so one
-invocation now handles a single 250-row upsert batch.
+Nine tables (eight catalogue tables plus `sync_state`) and `schema_migrations`. Ids are
+`GENERATED BY DEFAULT AS IDENTITY` so the cutover can insert existing ids and then
+`setval` each sequence. Timestamps are `timestamptz`, document dates are `date`,
+saved-search filters are `jsonb`.
 
-1. Read `sync_state`.
-2. If `restart` was requested or the previous pass is not `running`, open a new
-   generation: increment `generation`, clear the cursor and counters, set
-   `started_at`. Otherwise continue from `cursor`.
-3. List one page. Filter excluded keys in JavaScript; count them only.
-4. Upsert the included objects (one 250-row batch for a full page).
-5. When the page is the last one, mark every catalogued row whose `generation`
-   differs as `missing`.
-6. Write the cursor, status and counters back to `sync_state`.
+| Table | Purpose | Notable constraints |
+| --- | --- | --- |
+| `correspondents`, `document_types` | taxonomy | `name_norm` unique |
+| `tags` | hierarchical tags | `parent_id` self-FK `ON DELETE SET NULL`, `name_norm` unique |
+| `documents` | one row per S3 object | `UNIQUE (bucket, object_key)`, `status IN ('catalogued','missing')`, `is_excluded` |
+| `document_tags` | tag links | PK `(document_id, tag_id)`, both FKs cascade |
+| `notes` | free-text notes | FK to documents, cascade |
+| `saved_searches` | named filters | `filter_json jsonb` |
+| `exclusion_rules` | hidden prefixes/segments/suffixes | `UNIQUE (kind, pattern_norm)`, seeded `.git` segment and `keys/` prefix |
+| `sync_state` | one row (`id = 1`) | cursor, generation, counters, timestamps, `db_size_bytes` |
 
-Why every seen row is written each pass: the generation is what lets a completed
-pass identify rows the bucket no longer contains. Written rows are cheap metadata
-updates (≈4.3k against D1's 100k/day), and the counter is what the status line
-reports. A pass therefore costs `ceil(objects / 250)` requests and the same
-number of D1 write batches. The UI pauses briefly between pages and retries a
-`503 database_busy` page with backoff, so a full pass stays inside D1's limit.
+Indexes:
 
-SQLite has no `ON CONFLICT` clause on `INSERT ... SELECT`, so each batch is three
-statements over the same JSON array — one indexed existence check that keeps the
-inserted/updated counters honest, then the two writes:
+- `documents_obj_key_norm_idx`, `documents_filename_norm_idx` — text search and
+  sort support.
+- `documents_s3_modified_idx`, `documents_doc_date_idx`, `documents_size_idx`,
+  `documents_folder_idx`, `documents_correspondent_idx`, `documents_type_idx`,
+  `documents_status_idx` — filters and sorts.
+- `documents_visible_path_idx (object_key_norm, id)`,
+  `documents_visible_name_idx (filename_norm, id)` and
+  `documents_visible_added_idx (first_seen_at, id)`, all **partial**
+  (`WHERE status = 'catalogued' AND NOT is_excluded`) — the listing orders only
+  carry rows every browse query can use. The `added` index came out of
+  `npm run db:explain`, which showed a sequential scan and top-N sort for that
+  order on a 5,892-row seed.
+- `tags_parent_idx`, `document_tags_tag_idx`, `notes_document_idx`.
+
+No `pg_trgm` below 50k rows: the catalogue is ~4.3k rows and a plain `strpos` scan
+is cheaper than maintaining a trigram index. Revisit at 50k.
+
+`npm run db:explain` seeds 5,892 rows, runs `EXPLAIN (ANALYZE, BUFFERS)` for every
+sort and filter, and flags a sequential scan where a listing index was expected.
+The current result: all six sorts (both directions) and the default listing use an
+index; text search uses the path index; the unfiltered tag `EXISTS` and the rare
+"no extension" filter scan, both under 3 ms, which is why they stay unindexed.
+
+### `document_key_is_excluded(text)`
+
+One SQL function is the only SQL implementation of the rule set. It is used when a
+document row is written (sync, import) and when a rule changes. The JavaScript
+matcher in `src/exclusions.mjs` stays for sync-time filtering and for direct-read
+defence in depth; a test keeps the two in agreement on tricky keys.
+
+No triggers. `documents.is_excluded` is a column the write paths maintain:
+
+- sync sets it in the upsert;
+- import recomputes it for every row in the import transaction;
+- adding or deleting a rule recalculates it in the same transaction:
 
 ```sql
-SELECT object_key FROM documents WHERE bucket = ? AND object_key IN
-  (SELECT json_extract(value, '$.k') FROM json_each(?)) ;
-INSERT OR IGNORE INTO documents (...) SELECT ... FROM json_each(?) ;
-UPDATE documents AS d SET ... FROM json_each(?) AS j
-  WHERE d.bucket = ? AND d.object_key = json_extract(j.value, '$.k') ;
+UPDATE documents SET is_excluded = document_key_is_excluded(object_key_norm)
+WHERE is_excluded IS DISTINCT FROM document_key_is_excluded(object_key_norm);
 ```
 
-An indexed lookup of the chunk's keys beforehand distinguishes inserted from
-updated rows without guessing from `changes()`.
+Every listing and detail query also carries `NOT d.is_excluded` first, so a stale
+flag cannot widen a result. A mismatch query runs in the tests and the import gate.
 
-A failed page throws; `failSync` records `status = 'failed'` with a bounded,
-redacted reason (signed query parameters are replaced). The cursor is left
-unchanged, so the next call resumes rather than losing progress.
+## Reads
 
-## Filtering and paging
+`listDocuments` assembles, in order:
 
-`parseFilters` validates every field and rejects unknown ones, so a stored saved
-search cannot silently ignore a condition. `buildWhere` compiles the filter set
-into one WHERE clause with bound parameters, always ANDing the exclusion
-predicate first.
+1. tag tree (only when filtering by tag and descendants are requested);
+2. one page query `LIMIT pageSize + 1` — the extra row is `hasMore`;
+3. tags for the page (one query for all ids);
+4. one `COUNT(*)` **only when the cursor has no total**.
 
-- **Text**: keys are stored normalised (NFKD, accents stripped, lowercased) and
-  matched with `instr()` rather than `LIKE`, because D1 limits a LIKE pattern to
-  50 bytes. Quoted phrases stay whole; terms are capped at 8.
-- **Folder**: stored folders include the trailing slash (`School/2017/`), which is
-  what distinguishes files in the folder itself from files in a subfolder sharing
-  the prefix. `includeSubfolders` uses `substr(object_key_norm, 1, ?)`.
-- **Tags**: the tag tree is loaded once and expanded in JavaScript, so "tag plus
-  descendants" is a single `IN` list, not a recursive query.
-- **Inbox**: unreviewed *or* missing a correspondent, a type or any tag.
+The keyset cursor is `base64url(JSON)` and carries `sort`, `direction`, `value`,
+`id` and `total`. Page one computes the exact total; later pages echo it and run
+one fewer statement. `COUNT(*) OVER ()` is deliberately absent: it forces
+PostgreSQL to process the whole matching set before returning a page.
 
-Listing uses keyset pagination. The cursor carries the sort field, direction, the
-last row's sort value and its id, base64url-encoded; a cursor from another sort or
-direction is refused rather than misused. `ORDER BY` puts `id` last as a
-tie-breaker, and NULL placement is explicit:
+NULL ordering is explicit in both the ORDER BY and the cursor clause, so rows with
+a NULL date or size cannot be skipped or repeated at a page boundary. `hasMore`
+comes from the 51st row, never from the total.
 
-| Direction | NULLs | Cursor continuation |
+`catalogStats` is a boot-only route: two statements (catalogue totals/histogram,
+then sync state). `listFolders` derives the tree from `object_key` prefixes and
+excludes hidden prefixes. Taxonomy lists are three grouped queries (tags with
+counts, correspondents, document types).
+
+## Writes
+
+Every mutation runs inside `db.transaction`:
+
+- `updateDocument` / `bulkUpdateDocuments` (≤100 ids), recording `updated_by` and
+  `reviewed_at`;
+- `setDocumentTags` (validates ids, caps the count, replaces the link set);
+- tag create/rename/move/merge/delete (move walks the subtree to reject cycles;
+  merge re-points links, children and deletes the source);
+- taxonomy create/rename/delete (delete detaches documents, never deletes them);
+- notes create/edit/delete;
+- saved searches;
+- exclusion rule add/delete **plus** the `is_excluded` recalculation above.
+
+Unique violations surface as 409 `conflict`, not 500. Excluded documents are
+invisible to `/api/documents/:id`, `/content`, `/url`, `/tags` and `/notes`: the
+detail query carries the flag and the sync-time JS matcher re-checks the key.
+
+## Sync state machine (`src/sync.mjs`)
+
+One HTTP call advances **one page of 250 objects**. The client repeats until
+`page.finished`.
+
+Per page, five statements:
+
+1. read `sync_state`;
+2. `ListObjectsV2` (S3, not a database statement);
+3. pre-count `SELECT count(*) … WHERE object_key = any($1)`;
+4. one `INSERT … SELECT FROM unnest(...) ON CONFLICT (bucket, object_key) DO UPDATE`
+   for the whole page;
+5. write `sync_state` (cursor, counters, timestamps).
+
+The pre-count difference gives inserted/updated without `xmax` or any system
+column. The upsert also writes `is_excluded` through the SQL function.
+
+`generation` increases on restart. The missing pass (`status = 'missing'` for rows
+not seen this generation) runs **only** when all of the following hold:
+
+- the pass is finishing (`isTruncated` false);
+- at least one object was seen (`passSeenObjects`) — an empty first page never
+  marks the catalogue missing;
+- the generation on `sync_state` still matches the generation the pass started
+  with.
+
+The cursor lives in `sync_state`, so a closed tab, a Worker restart or a failed
+page resumes instead of restarting. `restart: true` abandons the cursor and opens a
+new generation. Failures are recorded with a redacted, bounded reason: signed query
+strings and credentials never reach the row or a log.
+
+`db_size_bytes` is `pg_database_size(current_database())`, best-effort: a failure
+leaves the previous value and never fails the page.
+
+## Exclusions
+
+Rules are `prefix`, `segment` or `suffix`, matched against the normalised
+(case-folded, diacritic-folded) object key. Defaults hide repository metadata and a
+private-keys prefix. Three independent defences:
+
+1. **Sync** does not insert excluded objects (`isExcludedKey`).
+2. **The database flag** hides rows from every list, count, folder and search.
+3. **Direct reads** re-check the key with the JS matcher before streaming or
+   presigning, against the rules as they are *now*.
+
+Removing a rule restores rows immediately because the recalc runs in the delete
+transaction; no resync is needed.
+
+## Content and downloads
+
+- `/api/documents/:id/content` streams from S3 through the Worker, same origin,
+  because the bucket has no CORS rule. `Range` is forwarded and `206`/`Content-Range`
+  are returned. Text is inline with a sandboxed CSP; PDFs inline for the viewer;
+  everything else `attachment`.
+- `/api/documents/:id/url` returns a 15-minute SigV4 presigned GET, signed with
+  WebCrypto in `src/presign/` (no SDK on that path), path-style aware for the local
+  mock. The secret never appears in the URL, the response or a log.
+
+## API surface
+
+| Method | Path | Notes |
 | --- | --- | --- |
-| ASC | last | value greater, or tie with greater id, or any NULL row |
-| DESC | first | value smaller, or tie with smaller id |
-| ASC cursor on NULL | — | remaining NULL rows with greater id |
-| DESC cursor on NULL | — | remaining NULL rows with smaller id **or any non-NULL row** |
+| GET | `/api/health` | public, no auth, no storage |
+| GET | `/api/db/health` | authenticated, `SELECT 1` and latency only |
+| GET | `/api/documents`, `/api/search` | filters, sort, keyset cursor |
+| GET | `/api/inbox`, `/api/folders`, `/api/stats` | catalogue views |
+| GET | `/api/bucket/status`, `/api/bucket/sync/status` | sync state |
+| POST | `/api/bucket/sync` | one 250-object page (202) |
+| GET/PATCH | `/api/documents/:id` | detail with notes; metadata edit |
+| GET/HEAD | `/api/documents/:id/content` | streamed, Range-aware |
+| POST | `/api/documents/:id/url` | presigned download |
+| PUT | `/api/documents/:id/tags` | replace tag set |
+| GET/POST | `/api/documents/:id/notes` | notes subresource |
+| PATCH | `/api/documents/bulk` | ≤100 ids |
+| GET/POST | `/api/tags`, `/api/correspondents`, `/api/document-types`, `/api/saved-searches`, `/api/exclusions` | create and list |
+| PATCH/DELETE | `…/:id` | rename, recolour, move, delete |
+| POST | `/api/tags/:id/merge` | merge into another tag |
+| PATCH/DELETE | `/api/notes/:id` | edit or delete a note |
 
-The last row is the one case that silently truncates a listing if it is wrong;
-`test/filters.test.mjs` pins both directions and `test/catalog.test.mjs` pages a
-nullable column to its end.
+Unknown routes 404; a known route with the wrong method 405; unknown JSON keys 400;
+bodies are capped at 256 KiB.
 
-A page costs one rows query, one count query and one tag query, whatever the page
-size. Bulk operations are single statements over `json_each()` arrays, so 100
-documents do not become 100 queries.
+## Frontend
 
-## Folders and tags
+`public/` is plain ES modules, no build step: `api.js` (fetch wrapper), `ui.js`
+(rendering helpers, modals, toasts), `viewer.js` (PDF.js), `app.js` (state, hash
+routing, views). The UI polls `/api/bucket/sync` while a sync runs, retrying
+`503 database_busy` with backoff. It renders `total` from the API, which is exact on
+page one and carried by the cursor afterwards.
 
-Folders are derived from `object_key`, never listed from S3: `listFolders` groups
-catalogued rows by stored folder prefix, strips excluded keys and aggregates child
-counts in JavaScript. The result is bounded (`LIMIT 2001`) and reports
-`truncated`.
+## Failure modes and status codes
 
-Tags are a tree in D1. Cycle rejection walks the subtree before a move; merge
-inserts the source's links into the target, reparents children and deletes the
-source in one `batch` transaction. Deleting a tag detaches documents (links
-cascade) and leaves children at the root (`ON DELETE SET NULL`).
+| Situation | Status | Body |
+| --- | --- | --- |
+| No/invalid Access JWT | 401 | `unauthorized` |
+| Access not configured | 503 | `auth_not_configured` |
+| Missing HYPERDRIVE binding | 503 | `database_not_configured` |
+| Neon suspended/unreachable | 503 | `database_unavailable`, `Retry-After: 5` |
+| Serialization failure/deadlock | 503 | `database_busy`, `Retry-After: 2` |
+| Write freeze active | 503 | `write_freeze`, `Retry-After: 60` |
+| Duplicate name/rule | 409 | `conflict` |
+| Missing credential for presign | 503 | `storage_not_configured` |
+| S3 list failure during sync | 502 | `sync_failed` (redacted reason stored) |
 
-## Content, viewer and downloads
+## Why these choices
 
-The bucket has no CORS rule, so a cross-origin `fetch()` of a presigned URL would
-be unreadable to JavaScript. Two paths therefore exist:
-
-- **Viewing**: `GET /api/documents/:id/content` streams the object through the
-  Worker with `Range` passthrough. PDF.js asks for byte ranges; images ask for the
-  whole object. A whole-object read uses the SDK. A ranged read uses a 60-second
-  presigned URL and a plain `fetch` with the `Range` header: SigV4 signs every
-  header the SDK sends, `Range` included, and the Workers runtime rewrites
-  request headers, so S3 answered the SDK's ranged reads with
-  `SignatureDoesNotMatch`. A presigned URL signs only `host`, so the Range header
-  survives. Responses carry `Content-Disposition` (inline only for PDF, raster
-  images and plain text/Markdown), `nosniff`, `no-store`, `Accept-Ranges` and a
-  `default-src 'none'; sandbox` CSP so a hostile file cannot execute in this
-  origin. HTML, XHTML, SVG and Office files are always attachments with an
-  octet-stream type. The shell's CSP allows inline styles (the viewer positions
-  highlights and the sync bar reports progress) but no inline or eval script.
-- **Downloading**: `POST /api/documents/:id/url` returns a 15-minute presigned URL
-  with an attachment disposition. The browser follows it with a normal
-  navigation, which needs no CORS.
-
-The presigner (`src/presign/custom.mjs`) derives the signing key once per
-credential scope and reuses it, so a page of links costs one HMAC each. It
-supports virtual-hosted and path-style endpoints (the local mock and S3-compatible
-stores). `test/presign.test.mjs` compares its signature with
-`@smithy/signature-v4` for the same canonical request.
-
-`public/viewer.js` lazy-loads PDF.js from the vendored build, renders thumbnails,
-supports zoom, rotate, page navigation, text search with highlight and a download
-button. Non-PDF types render text or Markdown (escaped) or the download fallback.
-
-## API
-
-All routes are authenticated, return JSON with `no-store`, and accept at most
-256 KB. Document reads are bounded and paginated.
-
-| Route | Purpose |
-| --- | --- |
-| `GET /api/health` | Public health probe |
-| `GET /api/bucket/status` | Bucket configuration, sync state, catalogue stats |
-| `POST /api/bucket/sync` | Advance one page; `{restart:true}` opens a new pass |
-| `GET /api/bucket/sync/status` | Sync state only |
-| `GET /api/documents`, `/api/search` | Catalogue listing with filters, sorting, cursor |
-| `GET/PATCH /api/documents/:id` | Read or edit metadata |
-| `GET/HEAD /api/documents/:id/content` | Same-origin stream with Range |
-| `POST /api/documents/:id/url` | Presigned download URL |
-| `PUT /api/documents/:id/tags` | Replace a document's tags |
-| `GET/POST /api/documents/:id/notes`, `PATCH/DELETE /api/notes/:id` | Notes |
-| `PATCH /api/documents/bulk` | Bulk tags, taxonomy, date, reviewed |
-| `GET /api/folders` | Folder tree for a path |
-| `GET /api/inbox` | Inbox listing plus count |
-| `GET /api/stats` | Catalogue, taxonomy and storage statistics |
-| `/api/tags`, `/api/tags/:id`, `POST /api/tags/:id/merge` | Tag tree |
-| `/api/correspondents`, `/api/document-types` | Taxonomy CRUD |
-| `/api/saved-searches` | Stored filter JSON |
-| `/api/exclusions` | Exclusion rules |
-
-## Testing architecture
-
-- `test/helpers.mjs` wraps `node:sqlite` in a D1-shaped interface
-  (`prepare/bind/all/first/run/batch`, `meta.changes/last_row_id/size_after`) and
-  applies the real migration, so foreign keys, uniques and cascades are the ones
-  production uses.
-- Unit tests cover validators, the presigner (against Smithy), the filter
-  compiler, exclusions, HTTP helpers and S3 request shaping with a fake client.
-- DB tests cover listing, paging, folders, tags, notes, saved searches, bulk and
-  the exclusion guard, plus an `EXPLAIN QUERY PLAN` check that the upsert key and
-  the default sort use their indexes.
-- Worker tests prove authentication happens before storage or D1, that assets are
-  gated, and exercise every API route.
-- `scripts/e2e.mjs` runs the Worker in workerd against local D1 and
-  `scripts/mock-s3.mjs`, which re-derives SigV4 signatures with `node:crypto`.
-  A second phase runs the production entry with Access configured and proves
-  signed-out requests are refused before any S3 call.
+- **Hyperdrive, not a Worker-side pool.** Workers isolates are short-lived; a pool
+  there leaks connections and hides cold starts. Hyperdrive pools once, close to
+  the database, and counts statements.
+- **No `COUNT(*) OVER ()`.** It would make every page pay for the full result set.
+- **Partial listing indexes, tuned by plan.** `npm run db:explain` is the
+  evidence: a missing `first_seen_at` index produced a top-N sort and was added as
+  migration `0002_visible_added_idx.sql`; no other order or filter needed one.
+- **No `xmax`.** The inserted/updated split comes from an explicit pre-count; no
+  system-column semantics to break across versions.
+- **No triggers for exclusions.** The flag is written by the two write paths and
+  recalculated with the rule change, in the same transaction; the SQL function is
+  the single implementation, and a mismatch query is part of verification.
+- **Neon over D1.** D1's statement/row limits and SQLite semantics were the reason
+  for the 250-object page and the `database_busy` retry loop. PostgreSQL gives real
+  types, `jsonb`, partial indexes and a planner. The move keeps the bucket,
+  Access, S3 boundary and UI unchanged.

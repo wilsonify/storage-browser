@@ -1,4 +1,10 @@
-# Document Browser: approved plan
+# Document Browser: approved plan (historical)
+
+> **Historical record.** This is the plan the first implementation was built from,
+> when the catalogue ran on Cloudflare D1. Storage has since moved to Neon
+> PostgreSQL behind Hyperdrive: D1 statements below are superseded by
+> [ARCHITECTURE.md](ARCHITECTURE.md), and the cutover runbook is in
+> [OPERATIONS.md](OPERATIONS.md). Scope and non-goals still describe the product.
 
 The plan this application was built from, kept as the record of what was in scope
 and what was deliberately left out. Implementation notes live in
@@ -153,7 +159,7 @@ bursts). Details and the production measurement checklist are in
 - Unit: 401/503 and auth-before-storage, validators, presign parity with
   `@smithy/signature-v4`, sync chunking/ETag/exclusion/generation, filter compiler,
   saved-search validation, tag cycles/merge/rename, bulk limits, cursors.
-- DB: the real migration on `node:sqlite` (foreign keys, uniques, cascades,
+- DB: the real migration (foreign keys, uniques, cascades,
   indexes checked with `EXPLAIN QUERY PLAN`, exclusion guards) plus D1-shaped
   limits.
 - e2e: `wrangler dev` + local D1 + a SigV4-verifying mock S3: browse, folders,

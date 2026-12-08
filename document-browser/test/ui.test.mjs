@@ -8,6 +8,8 @@ import {
   applySelection,
   describeActiveFilters,
   filterParamsFromEntries,
+  reviewProgress,
+  reviewShortcutFor,
   sortParams,
   withoutFilter,
 } from "../public/ui.js";
@@ -64,6 +66,10 @@ test("active filters describe every visible URL filter and ignore sort and pagin
   assert.equal(byKey.has("sort"), false);
   assert.equal(byKey.has("direction"), false);
   assert.equal(byKey.has("limit"), false);
+
+  // The inbox is catalogued by definition, so a status parameter is not one of
+  // its active filters even when an old URL still carries one.
+  assert.equal(describeActiveFilters(params, taxonomy, { inbox: true }).some((chip) => chip.key === "status"), false);
 });
 
 test("folder, subfolder, notes and exact-state filters are described", () => {
@@ -133,6 +139,33 @@ test("the filter form converts KB to bytes and omits the default state", () => {
 
   const missing = filterParamsFromEntries([["status", "missing"]]);
   assert.equal(missing.get("status"), "missing");
+});
+
+test("review progress is catalogue-wide and clamped", () => {
+  const progress = reviewProgress(4298, 4241);
+  assert.equal(progress.total, 4298);
+  assert.equal(progress.unreviewed, 4241);
+  assert.equal(progress.reviewed, 57);
+  assert.equal(progress.percent, (57 / 4298) * 100);
+  assert.equal(progress.label, "Catalogue review progress: 57 of 4298 reviewed · 4241 to go");
+
+  assert.equal(reviewProgress(10, 12).reviewed, 0);
+  assert.equal(reviewProgress(10, -2).reviewed, 10);
+  assert.equal(reviewProgress(0, 0).percent, 0);
+});
+
+test("review shortcuts ignore modifiers, repeats and composition", () => {
+  assert.equal(reviewShortcutFor("R"), "r");
+  assert.equal(reviewShortcutFor("j"), "j");
+  assert.equal(reviewShortcutFor("K"), "k");
+  assert.equal(reviewShortcutFor("r", { shiftKey: true }), null);
+  assert.equal(reviewShortcutFor("r", { ctrlKey: true }), null);
+  assert.equal(reviewShortcutFor("r", { metaKey: true }), null);
+  assert.equal(reviewShortcutFor("r", { altKey: true }), null);
+  assert.equal(reviewShortcutFor("r", { repeat: true }), null);
+  assert.equal(reviewShortcutFor("r", { isComposing: true }), null);
+  assert.equal(reviewShortcutFor("r", { defaultPrevented: true }), null);
+  assert.equal(reviewShortcutFor("x"), null);
 });
 
 test("selection stops exactly at the bulk ceiling and unselecting always works", () => {

@@ -225,9 +225,12 @@ export function buildWhere(filters, { tagIds = null } = {}) {
   const clauses = ["NOT d.is_excluded"];
   const params = [];
 
-  if (filters.status !== "all") {
+  // The inbox is catalogued by definition. Pin its status here as well as in
+  // inboxCount so a URL status filter can never widen it to missing rows.
+  const status = filters.inbox ? "catalogued" : filters.status;
+  if (status !== "all") {
     clauses.push("d.status = ?");
-    params.push(filters.status === "missing" ? "missing" : "catalogued");
+    params.push(status === "missing" ? "missing" : "catalogued");
   }
 
   for (const term of parseTerms(filters.q)) {

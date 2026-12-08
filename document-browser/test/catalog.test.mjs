@@ -144,6 +144,17 @@ test("inbox is unreviewed documents, independent of classification", async () =>
   // .git rows are unreviewed but must not appear.
   assert.equal(await inboxCount(db), inbox.total);
 
+  // Status filters cannot widen the inbox: the inbox pins them to catalogued,
+  // so status=all and status=missing both return the same two catalogued rows
+  // and the missing row never enters the queue.
+  const anyStatus = await listDocuments(db, parseFilters({ inbox: "true", status: "all" }));
+  assert.deepEqual(ids(anyStatus), [seeded.lecture, seeded.mortgage]);
+  assert.equal(anyStatus.total, inbox.total);
+  const missingStatus = await listDocuments(db, parseFilters({ inbox: "true", status: "missing" }));
+  assert.deepEqual(ids(missingStatus), [seeded.lecture, seeded.mortgage]);
+  assert.equal(missingStatus.documents.some((document) => document.id === seeded.missing), false);
+  assert.equal(missingStatus.total, inbox.total);
+
   // An unreviewed document with complete metadata (lecture has a correspondent,
   // type and tag) stays in the inbox until it is reviewed.
   assert.ok(inbox.documents.find((document) => document.id === seeded.lecture)?.correspondentName);

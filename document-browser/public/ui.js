@@ -10,6 +10,38 @@ import { formatBytes } from "./format.js";
 export const NO_EXTENSION = "__none__";
 export const MAX_BULK_SELECTION = 100;
 
+/**
+ * Catalogue-wide review progress. The denominator is the catalogued,
+ * non-excluded total; filters never change it.
+ */
+export function reviewProgress(total, unreviewed) {
+  const safeTotal = Number.isFinite(Number(total)) ? Math.max(0, Number(total)) : 0;
+  const safeUnreviewed = Number.isFinite(Number(unreviewed)) ? Math.max(0, Number(unreviewed)) : 0;
+  const reviewed = Math.max(0, safeTotal - safeUnreviewed);
+  const percent = safeTotal ? Math.min(100, (reviewed / safeTotal) * 100) : 0;
+  return {
+    total: safeTotal,
+    unreviewed: safeUnreviewed,
+    reviewed,
+    percent,
+    label: `Catalogue review progress: ${reviewed} of ${safeTotal} reviewed · ${safeUnreviewed} to go`,
+  };
+}
+
+/**
+ * The review keyboard action, or null when the event should be left alone.
+ * Repeats, modifiers, IME composition and already-handled events are ignored;
+ * the review bar's buttons remain the accessible path.
+ */
+export function reviewShortcutFor(
+  key,
+  { shiftKey = false, ctrlKey = false, metaKey = false, altKey = false, repeat = false, isComposing = false, defaultPrevented = false } = {},
+) {
+  if (defaultPrevented || repeat || shiftKey || ctrlKey || metaKey || altKey || isComposing) return null;
+  const normalized = String(key ?? "").toLowerCase();
+  return normalized === "r" || normalized === "j" || normalized === "k" ? normalized : null;
+}
+
 export const SORT_OPTIONS = [
   { value: "path", label: "Path" },
   { value: "name", label: "Filename" },
@@ -60,7 +92,7 @@ function nameFor(rows, id) {
  * Describes the filters a URL actually carries, in the order they appear in the
  * UI. Sort and paging parameters are deliberately not filters.
  */
-export function describeActiveFilters(params, taxonomy = {}) {
+export function describeActiveFilters(params, taxonomy = {}, { inbox = false } = {}) {
   const get = (key) => params.get(key) || "";
   const chips = [];
   const add = (key, label, value) => chips.push({ key, label, value });
@@ -115,7 +147,9 @@ export function describeActiveFilters(params, taxonomy = {}) {
   if (get("documentTypeId")) add("documentTypeId", "Document type", nameFor(taxonomy.documentTypes, get("documentTypeId")));
   if (get("notes")) add("notes", "Notes", `“${get("notes")}”`);
 
-  if (get("status") && get("status") !== "catalogued") {
+  // The inbox is always catalogued, so its status parameter is not a filter
+  // there even if an old or hand-written URL still carries one.
+  if (!inbox && get("status") && get("status") !== "catalogued") {
     add("status", "Catalog state", get("status") === "missing" ? "Missing from the bucket" : "Any state");
   }
 

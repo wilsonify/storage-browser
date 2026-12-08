@@ -108,6 +108,14 @@ test("the inbox is only unreviewed documents, independent of metadata", () => {
   const tagged = buildWhere(parseFilters({ inbox: "true", tagIds: "4" }));
   assert.match(tagged.sql, /d\.reviewed_at IS NULL/);
   assert.match(tagged.sql, /EXISTS \(SELECT 1 FROM document_tags dt2/);
+
+  // A status filter cannot widen the inbox beyond catalogued rows; the count
+  // always uses the catalogued guard, so the list must too.
+  for (const status of ["all", "missing"]) {
+    const pinned = buildWhere(parseFilters({ inbox: "true", status }));
+    assert.equal(pinned.sql, "NOT d.is_excluded AND d.status = ? AND d.reviewed_at IS NULL");
+    assert.deepEqual(pinned.params, ["catalogued"]);
+  }
 });
 
 test("status 'all' removes the status predicate", () => {

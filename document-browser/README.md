@@ -31,8 +31,9 @@ Deeper documents:
   searches.
 - **Filter** by filename/path/notes text, extension, MIME type, size, S3
   modification date, document date, tag (including descendants), correspondent,
-  type, inbox state and catalogued/missing status. The filter panel collapses on
-  narrow screens, and every applied filter becomes a removable chip above the
+  type, inbox state and catalogued/missing status. The inbox itself is always
+  catalogued, so it hides the catalog-state control. The filter panel collapses
+  on narrow screens, and every applied filter becomes a removable chip above the
   results. The extension filter accepts `__none__` for objects with no filename
   extension; an empty value means any type.
 - **Sort** by name, path, size, S3 date, document date or date added, with keyset
@@ -48,6 +49,12 @@ Deeper documents:
   dates and notes are optional classification that can be added later. The inbox
   is the catalogued, non-excluded set with no review timestamp, so it is a review
   queue rather than a metadata-completeness report.
+- **Review** through the loaded inbox page with Previous/Next and `R`/`J`/`K`.
+  The queue remembers the filtered and sorted inbox URL, re-reads each document
+  by id, shows an item reviewed elsewhere as Reviewed without writing again, and
+  returns to the same inbox view at the end. Progress is catalogue-wide: it is
+  the catalogued, non-excluded total minus the global unreviewed count, and
+  filters never change the denominator.
 - **View** PDFs (thumbnails, zoom, rotate, page navigation, in-PDF search,
   highlight), images and text/Markdown inline. Everything else is an explicit
   download.
@@ -68,8 +75,10 @@ Deeper documents:
 | `+` / `−` | PDF viewer | Zoom in or out |
 | `0` | PDF viewer | Fit the page to the viewer width |
 
-The viewer only handles these keys when focus is inside it and the target is not
-an input, so typing a page number or a search term is never intercepted.
+Review shortcuts are ignored while focus is in an input, textarea, select or
+contenteditable element, while a dialog is open, or while Ctrl, ⌘, Alt or Shift
+is held. The viewer only handles its keys when focus is inside it and the target
+is not an input, so typing a page number or a search term is never intercepted.
 
 ### What it deliberately does not do
 
@@ -141,7 +150,7 @@ until `page.finished` is true.
 ## Tests and checks
 
 ```bash
-npm test                 # 148 tests on PGlite through the real pg client (no network)
+npm test                 # 150 tests on PGlite through the real pg client (no network)
 npm run test:coverage    # the same suite with an 80/80/80 gate
 npm run check:syntax     # parses every .mjs file, including public/ modules
 npm run check:deploy     # wrangler deploy --dry-run, dev-code leak and D1-free checks
@@ -284,7 +293,7 @@ document-browser/
 ├── scripts/                     migrate, export/import/verify-transfer, e2e,
 │                                e2e-hyperdrive, dev, dev-db, capacity-spike,
 │                                check-syntax, coverage, check-deploy, mock-s3
-└── test/                        148 tests: auth, http, presign, s3, filters,
+└── test/                        150 tests: auth, http, presign, s3, filters,
                                  exclusions, catalog, sync, worker, routes, UI helpers,
                                  transfer drills; pg.integration and the Hyperdrive
                                  harness are separate gates

@@ -167,12 +167,22 @@ a NULL date or size cannot be skipped or repeated at a page boundary. `hasMore`
 comes from the 51st row, never from the total.
 
 `/api/inbox` is the same listing with `reviewed_at IS NULL` and the same
-catalogued/non-excluded guards. Review completion is independent of metadata: a
-reviewed document leaves the inbox even when it has no correspondent, document
-type or tags. `inboxCount` uses the identical predicate, so the badge, the
-catalogue-wide progress line (catalogued total minus unreviewed) and the listing
-cannot disagree. The document page's review queue is a client-side snapshot of
-the loaded inbox page; each document is re-read by id before it is displayed.
+catalogued/non-excluded guards. The compiler pins `status='catalogued'` for the
+inbox even when a URL carries `status=all` or `status=missing`, and the inbox UI
+hides that control. Review completion is independent of metadata: a reviewed
+document leaves the inbox even when it has no correspondent, document type or
+tags. `inboxCount` uses the identical predicate, so the badge, the catalogue-wide
+progress line (catalogued total minus unreviewed) and the listing cannot
+disagree.
+
+The document page's review queue is a client-side snapshot of the loaded inbox
+page: the ids and the originating filtered/sorted inbox URL, held only while the
+route is a document and cleared on leaving it. Each queued document is re-read by
+id, so an item already reviewed elsewhere is shown as Reviewed and advances
+without another write. Marking reviewed advances in place; the last item returns
+to the same inbox view and reloads its first eligible batch rather than paging an
+old offset. `R`/`J`/`K` are ignored while typing, while a dialog is open, or while
+any modifier is held.
 
 `catalogStats` is a boot-only route: two statements (catalogue totals/histogram,
 then sync state). `listFolders` derives the tree from `object_key` prefixes and

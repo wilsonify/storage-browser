@@ -1,17 +1,18 @@
 # Cloudflare deployment (admins)
 
-A complete runbook for putting any of the three browsers on Cloudflare's free
+A complete runbook for putting any of the four browsers on Cloudflare's free
 plan, privately, behind Cloudflare Access. Budget about 20 minutes per Worker.
 
 The apps are **independent Workers** with independent hostnames, Access
-applications and bucket settings. Deploy one, two or all three; deploying one does
-not deploy the others.
+applications and bucket settings. Deploy one, two, three or all four; deploying
+one does not deploy the others.
 
 | App | Worker entry | Public assets | Config template | Deploy command |
 | --- | --- | --- | --- | --- |
 | **S3 Browser** | `cloudflare/worker.mjs` | `index.html` + `assets/` (static) | `s3-browser/wrangler.example.jsonc` | `npx wrangler deploy` |
 | **Photo Browser** | `src/worker.mjs` | `public/` through the Worker | `photo-browser/wrangler.example.jsonc` | `npm run deploy` |
 | **Audio Browser** | `src/worker.mjs` | `public/` through the Worker | `audio-browser/wrangler.example.jsonc` | `npm run deploy` |
+| **Video Browser** | `src/worker.mjs` | `public/` through the Worker | `video-browser/wrangler.example.jsonc` | `npm run deploy` |
 
 Hosting cost target: **$0** inside Cloudflare's free allowances. AWS S3 is paid:
 storage, requests and the data transfer AWS charges when objects are read. Read
@@ -35,7 +36,7 @@ modes.
 | A domain | **Not required** — `workers.dev` is enough and supports one-click Access |
 
 You do **not** need a database, KV namespace, R2 bucket, Durable Object,
-Cloudflare Queue service, container or custom domain for any of the three.
+Cloudflare Queue service, container or custom domain for any of the four.
 
 ## 1. Configure the Worker
 
@@ -105,6 +106,25 @@ cp wrangler.example.jsonc wrangler.jsonc
 | `ACCESS_TEAM_DOMAIN` | Access team domain. Empty fails closed with `503`. |
 | `ACCESS_AUD` | This Worker's Access AUD tag. Empty fails closed. |
 
+### Video Browser
+
+```bash
+cd video-browser
+npm install
+cp wrangler.example.jsonc wrangler.jsonc
+```
+
+| Var | What to set |
+| --- | --- |
+| `VIDEO_BROWSER_BUCKET` | Bucket the UI opens. Required. |
+| `ALLOWED_BUCKETS` | Comma-separated allow-list string; empty exposes every bucket the key can reach. |
+| `AWS_REGION` | S3 region. Default `us-east-1`. |
+| `S3_ENDPOINT` | Optional S3-compatible endpoint; path-style requests are used when set. |
+| `PAGE_SIZE` | Videos per page; default 24, clamped to 6..120. |
+| `PRESIGN_TTL_SECONDS` | Playback/download URL lifetime; default 3600, clamped to 60..604800. |
+| `ACCESS_TEAM_DOMAIN` | Access team domain. Empty fails closed with `503`. |
+| `ACCESS_AUD` | This Worker's Access AUD tag. Empty fails closed. |
+
 ## 2. Deploy once and set AWS secrets
 
 Deploy before Access is configured; privileged routes fail closed until Access
@@ -131,13 +151,20 @@ npx wrangler login
 npm run deploy
 npx wrangler secret put AWS_ACCESS_KEY_ID
 npx wrangler secret put AWS_SECRET_ACCESS_KEY
+
+# Video Browser
+cd ../video-browser
+npx wrangler login
+npm run deploy
+npx wrangler secret put AWS_ACCESS_KEY_ID
+npx wrangler secret put AWS_SECRET_ACCESS_KEY
 ```
 
-Use a dedicated IAM user per app: read/write for S3 Browser, read-only for Photo
-and Audio. Secrets are never sent to the browser or embedded in assets. Rotating
-a key takes effect when you run `wrangler secret put` again.
+Use a dedicated IAM user per app: read/write for S3 Browser, read-only for Photo,
+Audio and Video. Secrets are never sent to the browser or embedded in assets.
+Rotating a key takes effect when you run `wrangler secret put` again.
 
-The Worker names become `https://<name>.<subdomain>.workers.dev`. Keep the three
+The Worker names become `https://<name>.<subdomain>.workers.dev`. Keep the four
 names distinct.
 
 ## 3. Put Cloudflare Access in front
@@ -157,9 +184,9 @@ Repeat for **each Worker**:
    the dashboard under **Settings → Variables and Secrets** — then redeploy.
 
 Each hostname needs its **own Access application and AUD**. An AUD is bound to one
-application, so Photo Browser's AUD cannot be reused for Audio Browser or S3
-Browser. The team domain can be shared. Both values are public identifiers, not
-secrets; leaving either empty keeps the Worker closed.
+application, so Photo Browser's AUD cannot be reused for Audio Browser, Video
+Browser or S3 Browser. The team domain can be shared. Both values are public
+identifiers, not secrets; leaving either empty keeps the Worker closed.
 
 > **Why the Worker verifies the token too.** Access only guards the routes it is
 > attached to. Preview URLs, a second route, or a future misconfiguration can
@@ -217,6 +244,18 @@ Work through these in order; each step isolates one layer.
 5. `/api/health` is gated by Access at the edge even though the Worker route skips
    JWT verification.
 
+### Video Browser
+
+1. Sign in and browse to a folder with videos; open a video page and play it.
+2. Seek in the player. The browser fetches a `206` range directly from S3; video
+   bytes never pass through the Worker. A seek near the end must also work.
+3. Let a video end; the next video on the page loads. At the last video of a page,
+   "Continue to the next page" appears and auto-advance follows it.
+4. Signed out, `/browse`, `/video`, `/styles.css` and `/player.js` must return
+   `401` (or the Access login), with no storage request first.
+5. `/api/health` is gated by Access at the edge even though the Worker route skips
+   JWT verification.
+
 ## Multi-app isolation
 
 | App | Worker name (default) | Bucket var | IAM scope | Access |
@@ -224,6 +263,7 @@ Work through these in order; each step isolates one layer.
 | S3 Browser | `s3-browser` | `S3_BROWSER_BUCKET` | List, read, write, delete on intended buckets | Own application/AUD |
 | Photo Browser | `photo-browser` | `PHOTO_BROWSER_BUCKET` | List + read only | Own application/AUD |
 | Audio Browser | `audio-browser` | `AUDIO_BROWSER_BUCKET` | List + read only | Own application/AUD |
+| Video Browser | `video-browser` | `VIDEO_BROWSER_BUCKET` | List + read only | Own application/AUD |
 
 The apps may point at the same bucket and different prefixes, or at separate
 buckets. Prefer separate buckets or prefixes and separate IAM keys: a bug or a
@@ -243,6 +283,10 @@ npm run deploy
 
 # Audio Browser
 cd ../audio-browser
+npm run deploy   # wrangler deploy --keep-vars
+
+# Video Browser
+cd ../video-browser
 npm run deploy   # wrangler deploy --keep-vars
 ```
 
@@ -265,18 +309,21 @@ changed since the target version. Verify `ACCESS_TEAM_DOMAIN` and `ACCESS_AUD`
 after any rollback. A redeploy resets S3 Browser's in-memory operation queue, so
 do not deploy while someone is waiting on a long move.
 
-Audio Browser's `npm run deploy` uses `wrangler deploy --keep-vars`. That protects
-dashboard-set values only when the config does not set them: never copy the empty
-example over a live `wrangler.jsonc` and deploy, or you will upload empty bucket
-and Access values. To restore a known-good version:
+Audio and Video Browser's `npm run deploy` uses `wrangler deploy --keep-vars`. That
+protects dashboard-set values only when the config does not set them: never copy
+the empty example over a live `wrangler.jsonc` and deploy, or you will upload
+empty bucket and Access values. To restore a known-good version:
 
 ```bash
 npx wrangler versions list --name audio-browser
 npx wrangler versions deploy <known-good-version-id>@100 --name audio-browser
+
+npx wrangler versions list --name video-browser
+npx wrangler versions deploy <known-good-version-id>@100 --name video-browser
 ```
 
 `wrangler rollback` restores the previous deployment, which may itself be broken;
-deploying a known-good version id is safer for Audio Browser.
+deploying a known-good version id is safer for Audio and Video Browser.
 
 ## Free-plan guardrails
 
@@ -285,8 +332,8 @@ deploying a known-good version id is safer for Audio Browser.
 - Enable Access only on the routes you use; remember preview URLs.
 - **S3 Browser polls** `/api/operations` every 1.2 seconds while a tab is open —
   roughly 72,000 requests/day for one idle tab against 100,000/day. Close tabs.
-- Photo and Audio Browser do not poll, but their CSS/JS and pages pass through the
-  authenticated Worker. Media bytes go directly to S3.
+- Photo, Audio and Video Browser do not poll, but their CSS/JS and pages pass
+  through the authenticated Worker. Media bytes go directly to S3.
 - If you approach the request ceiling, fix usage or batching, not the plan.
 
 ## Pre-deploy verification
@@ -301,9 +348,9 @@ WRANGLER_LOG=debug npx wrangler deploy --dry-run --outdir .wrangler/dry-run
 ```
 
 For S3 Browser, the debug log prints an `Ignoring asset:` line for each excluded
-path; only `index.html` and the two icons under `assets/` should remain. Photo and
-Audio `check:deploy` reject a bundle that contains the development harness; Photo
-Browser also rejects the benchmark entry.
+path; only `index.html` and the two icons under `assets/` should remain. Photo,
+Audio and Video `check:deploy` reject a bundle that contains the development
+harness; Photo Browser also rejects the benchmark entry.
 
 ## Troubleshooting
 
@@ -314,11 +361,13 @@ Browser also rejects the benchmark entry.
 | `503 Authentication is not available` | `ACCESS_TEAM_DOMAIN` / `ACCESS_AUD` empty or wrong, or JWKS unreachable | Set both vars and redeploy; the team domain is `<team>.cloudflareaccess.com` |
 | `503 Object storage is not configured` | AWS secrets missing | Step 2 |
 | `403` from S3 | IAM policy too narrow, wrong region, or bucket outside the allow-list | Check the policy and `AWS_REGION` |
-| Photo or Audio assets return `401` | Expected: assets are authenticated through the Worker | Sign in; this is not a static-hosting bug |
+| Photo, Audio or Video assets return `401` | Expected: assets are authenticated through the Worker | Sign in; this is not a static-hosting bug |
 | S3 Browser operations vanish | Non-durable module-local queue | Known limitation |
 | S3 Browser rejects a local-file drop | Hosted Workers cannot read your filesystem | Use local/desktop S3 Browser |
 | `Error 1027` | 100,000 requests/day exceeded on Free | Wait for the UTC reset; reduce polling |
 | Audio playback stops seeking | The presigned URL expired | Reload; raise `PRESIGN_TTL_SECONDS` if tracks are longer |
+| Video playback stops seeking | The presigned URL expired, or a temporary AWS session key ended early | Reload and resume; raise `PRESIGN_TTL_SECONDS` only if the credential outlives it |
+| Video shows "could not be played" | The container's codec is not supported by the browser, or the link was refused | Use the download link; try another browser; reload to sign a new link |
 | One app returns `401` after sign-in while a sibling works | `ACCESS_AUD` was copied from the sibling Worker; the shared team login succeeds, then this Worker rejects the token | Give each Worker its own Access application and AUD |
 
 ## What is not handled for you

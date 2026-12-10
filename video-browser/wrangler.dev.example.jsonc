@@ -1,0 +1,38 @@
+// Local development only. Copy to wrangler.dev.jsonc (gitignored) and point
+// VIDEO_BROWSER_BUCKET / S3_ENDPOINT at whatever you are testing against.
+//
+// This config uses src/dev-entry.mjs, which injects a fixed local caller because
+// verifying a real Cloudflare Access JWT needs a tenant over HTTPS. The
+// production template never points at it, and test/config.test.mjs enforces that.
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "video-browser-dev",
+  "main": "./src/dev-entry.mjs",
+  "compatibility_date": "2025-09-24",
+  "compatibility_flags": ["nodejs_compat"],
+  "alias": {
+    "@aws-sdk/xml-builder": "@aws-sdk/xml-builder/dist-cjs/index.js"
+  },
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS",
+    "run_worker_first": true
+  },
+  "vars": {
+    "VIDEO_BROWSER_BUCKET": "my-video-bucket",
+    "ALLOWED_BUCKETS": "my-video-bucket",
+    "AWS_REGION": "us-east-1",
+    "S3_ENDPOINT": "",
+    "PAGE_SIZE": "24",
+    "PRESIGN_TTL_SECONDS": "3600",
+    "ACCESS_TEAM_DOMAIN": "",
+    "ACCESS_AUD": ""
+  },
+  "dev": {
+    "port": 8787,
+    "ip": "127.0.0.1"
+  },
+  "observability": {
+    "enabled": false
+  }
+}

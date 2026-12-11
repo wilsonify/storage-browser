@@ -1,8 +1,9 @@
 # video-browser
 
-A small, HTML-native browser and player for **videos in a private S3 bucket**.
+A small, HTML-native browser and player for **videos in private S3 buckets**.
 Server-rendered pages, one Cloudflare Worker, no database, no frontend framework,
-no build step for the UI.
+no build step for the UI. One deployment can serve several buckets, and a
+switcher in the header moves between them.
 
 The browser streams the video itself: a video page renders one short-lived
 presigned URL and a native `<video controls>` element, so playback and seeking
@@ -12,6 +13,8 @@ through the Worker.
 ## What it does
 
 - Browse a bucket by prefix, with breadcrumbs and keyset pagination
+- More than one bucket in one deployment: a header switcher, `?b=<alias>` in the
+  URL, and one bucket listed at a time
 - Video list with file name, size and modification date
 - Per-video page: native `<video>` player, previous/next links, "Continue to the
   next page" at a page boundary, download link and the S3 object facts in a
@@ -102,8 +105,9 @@ point:
 
 ```bash
 cp wrangler.dev.example.jsonc wrangler.dev.jsonc   # gitignored
-# set VIDEO_BROWSER_BUCKET, AWS_REGION and (for MinIO or a mock) S3_ENDPOINT,
-# then provide your own AWS keys for the dev session
+# set BUCKETS ("tele=my-video-bucket"), DEFAULT_BUCKET_ALIAS, AWS_REGION and
+# (for MinIO or a mock) S3_ENDPOINT, then provide your own AWS keys for the
+# dev session
 npm run dev                                        # http://127.0.0.1:8787
 ```
 
@@ -119,8 +123,8 @@ request fail with a validation error).
 
 | Var | Purpose |
 | --- | --- |
-| `VIDEO_BROWSER_BUCKET` | Bucket the UI opens. Required. |
-| `ALLOWED_BUCKETS` | Comma-separated allow-list. Empty exposes every bucket the key can reach. |
+| `BUCKETS` | The only bucket setting: `alias=bucket,alias=bucket`, e.g. `tele=064592191516-tele,mov=064592191516-mov`. Required. It is also the allow-list, so a bucket that is not listed cannot be read. |
+| `DEFAULT_BUCKET_ALIAS` | Alias the bare URL opens. Defaults to the first entry in `BUCKETS`, and must be one of its aliases. |
 | `AWS_REGION` | S3 region. Default `us-east-1`. |
 | `S3_ENDPOINT` | Optional S3-compatible endpoint; path-style requests are used when set. |
 | `PAGE_SIZE` | Videos per page, default 24, clamped to 6..120. |
@@ -134,6 +138,32 @@ Secrets (never commit these):
 npx wrangler secret put AWS_ACCESS_KEY_ID
 npx wrangler secret put AWS_SECRET_ACCESS_KEY
 ```
+
+### Choosing a bucket in the URL
+
+| Request | Bucket opened |
+| --- | --- |
+| `/browse` | the default alias |
+| `/browse?b=mov` | the `mov` alias |
+| `/browse?b=tele` | the default alias, written out in full |
+
+- Every generated link carries `b=` only when the alias is not the default, so
+the bare URL stays short. Folder links, breadcrumbs, the pager, prev/next and
+"Back to the folder" all stay inside the bucket you were looking at.
+- Switching bucket keeps the folder, the filter and the sort, and starts a new
+listing: the cursor of the other bucket is dropped, because a cursor from one
+bucket means nothing in another.
+- An unknown or malformed alias is a `400`. A malformed `BUCKETS` value is a
+`503` and no page is served. Neither case falls back to another bucket.
+- Pages show the alias label (`Tele`, `Mov`), never the bucket name. The bucket
+name stays in the configuration.
+- **Bookmarks.** A bookmark of the default bucket (`/browse`) follows whatever
+`DEFAULT_BUCKET_ALIAS` says when it is opened. A bookmark of a non-default
+bucket keeps pointing at that bucket after the default changes.
+
+The bucket map is the only gate: `S3Adapter.resolveBucket` refuses any bucket
+that is not in it, so a key that exists in the other bucket cannot be reached by
+editing a URL.
 
 ### Why the playback URL carries a type and an expiry
 
@@ -165,11 +195,17 @@ For a **new** Worker:
 ```bash
 cd video-browser
 cp wrangler.example.jsonc wrangler.jsonc   # gitignored
+# set BUCKETS to every bucket this deployment serves, and DEFAULT_BUCKET_ALIAS
 npx wrangler login
 npx wrangler deploy
 npx wrangler secret put AWS_ACCESS_KEY_ID
 npx wrangler secret put AWS_SECRET_ACCESS_KEY
 ```
+
+One Worker, one Access application, one set of AWS secrets. Adding a bucket is a
+change to `BUCKETS` and a redeploy; it is not a second deployment. The IAM key
+needs `s3:ListBucket` on each listed bucket and `s3:GetObject` on
+`<bucket>/*`.
 
 ### First deployment: Access and variables
 
@@ -187,10 +223,18 @@ Access application: an AUD is bound to one application, so a sibling project's
 AUD cannot be reused here, and it cannot be read out of the login redirect — copy
 it from the application's **Additional settings**.
 
+That one application covers every bucket this deployment serves. A visitor who
+is admitted once can open every alias, and a second bucket does not widen who can
+reach the hostname. An earlier deployment served the second bucket from a
+separate Worker, `video-browser-mov`, with its own AUD. It is deleted; only
+`video-browser` answers.
+
 Access protects the whole hostname once enabled, so `/api/health` is behind the
 login too. The Worker still answers it without touching storage; it is simply not
-reachable by an anonymous caller. Add an Access **Bypass** policy for that path
-if an external uptime check needs it.
+reachable by an anonymous caller. This deployment keeps it behind Access: add a
+Bypass policy for that path only if an external uptime check needs one, and
+remember that a public `200` proves the Worker answers, not that S3 reads or
+playback work.
 
 ### Redeploying a dashboard-configured Worker
 
@@ -269,21 +313,24 @@ Worker so they cannot bypass that policy.
 ```bash
 npm test               # node --test: unit suites
 npm run test:coverage  # same suite with the 80/80/80 gate
-npm run test:e2e       # real Worker in workerd against a mock S3
+npm run test:e2e       # real Worker in workerd against a mock S3, two buckets
+npm run test:browser   # headless Chrome: decode, play, seek, resume, switcher
 npm run check:deploy   # real Wrangler bundle dry run
 npm run check:syntax   # node --check over every .mjs/.js file
 ```
 
 Everything runs offline. RSA keys for the Access suite are generated per run, the
 JWKS endpoint is stubbed, and S3 is replaced by an in-memory implementation with
-S3's delimiter and keyset semantics.
+S3's delimiter and keyset semantics. `test:e2e` and `test:browser` both write
+`wrangler.e2e.jsonc`, so do not run them at the same time.
 
 ### End-to-end against a local mock S3
 
 `npm run test:e2e` proves browsing and playback through the real Worker bundle in
 workerd, with no AWS account, credentials or network:
 
-1. `scripts/mock-s3.mjs` starts an in-memory S3 endpoint on loopback. It
+1. `scripts/mock-s3.mjs` starts an in-memory S3 endpoint on loopback, serving two
+   buckets on one port. It
    implements `ListObjectsV2` with a delimiter and `StartAfter`, `HeadObject`,
    ranged `GetObject` with `206`/`Content-Range`/`416`, the `response-*`
    overrides, a denied object, signature expiry, and it **verifies SigV4 itself**
@@ -313,6 +360,12 @@ workerd, with no AWS account, credentials or network:
    `/browse`, `/video`, `/styles.css` are `401` with `WWW-Authenticate: Bearer`,
    and the mock sees no storage request. A third phase runs it with no Access
    values and asserts `503` everywhere.
+8b. A bucket-isolation table runs against the two mock buckets: each listing
+   shows only its own bucket's objects, each video page signs a URL for its own
+   bucket, a key that exists only in the other bucket is a `404` on this one, an
+   unknown or malformed alias is a `400`, and each of those refusals is proven to
+   have made no storage request at all. Previous/next and "Continue to the next
+   page" stay in the selected bucket.
 
 Substitutions, stated plainly: S3 is the mock, and the authenticated phase uses
 `src/dev-entry.mjs`, which wraps the same `createHandler` as production — real
@@ -322,17 +375,25 @@ error mapping) is the code that ships.
 
 ### Real-browser check
 
-On 2026-12-10 two CC0 samples (MDN `flower.mp4`, 1.1 MB, and `flower.webm`,
-541 KB) were served through the mock and opened in Chrome:
+`npm run test:browser` starts the same mock and the same Worker bundle, then
+drives the Chrome already installed on the machine over the DevTools protocol.
+It downloads one small real MP4 into the system temp directory and checks:
 
-- the MP4 played and seeking moved the playhead;
-- the WebM played;
-- after the 60-second test TTL, a fetch with the expired URL showed "This
-  playback link expired at … Reload and resume to sign a new link";
-- **Reload and resume** signed a new link and restored the position.
+- the element decodes it (`readyState`, `videoWidth`, `duration`) and has native
+  controls;
+- `play()` advances the playhead, and seeking to the middle and near the end
+  lands where it was asked to;
+- the seeks arrive as range requests, and the file is not downloaded again;
+- `#t=<seconds>` restores a position after a reload;
+- previous/next and auto-advance follow the links the page rendered, inside the
+  same bucket;
+- the bucket switcher marks the current alias;
+- an expired link shows the expiry message and a recovery control, and a file
+  that cannot be decoded shows the codec message instead.
 
-This was against the mock, not a live bucket. A live bucket, its IAM policy and
-Access tenant are still yours to verify with the checklist below.
+It reports `PASS`/`FAIL` per check and exits non-zero on any failure. This is
+still the mock, not a live bucket: a live bucket, its IAM policy and the Access
+tenant are yours to verify with the checklist below.
 
 ## Manual acceptance checklist
 
@@ -345,6 +406,8 @@ Run this against the real deployment once, with a scratch folder:
 | Seeking (start, middle, end) | Works in both directions |
 | WebM | Plays where the browser supports its codecs |
 | Unsupported codec | The "could not be played" message, not a silent failure |
+| Bucket switcher | Each alias opens its own bucket, and the folder, filter and sort are kept |
+| Bucket isolation | A key from the other bucket is a 404, never a page from the wrong bucket |
 | Expired link | The expiry message and a working Reload and resume |
 | Download | Saves the original file, not a rewritten one |
 | Access without a token | `401` (or the Access login) before any storage request |
@@ -372,7 +435,7 @@ larger than audio egress.
 | `src/auth.mjs` tests | `s3-browser/cloudflare/auth.test.mjs` | None; the module path is identical. |
 | `src/keys.mjs` | `audio-browser/src/keys.mjs` | None; a config test compares the two. |
 | `src/presign/custom.mjs` | `photo-browser/src/presign/custom.mjs` via audio-browser | Header only; it already takes `responseContentType`. |
-| `src/s3.mjs` validators, `S3Adapter` | `audio-browser/src/s3.mjs` | `VIDEO_BROWSER_BUCKET`, no playlist read, no object-body read. |
+| `src/s3.mjs` validators, `S3Adapter` | `audio-browser/src/s3.mjs` | Bucket map instead of one bucket, no playlist read, no object-body read. |
 | `src/videos.mjs` paging model | `audio-browser/src/tracks.mjs` | Video predicate instead of MP3, no playlists, plus the navigation contract. |
 | `scripts/` | `audio-browser/scripts/` | Mock S3 counts ranged bytes; the e2e asserts the range matrix. |
 | CSS design tokens | `s3-browser/index.html` | Visual language only. |
@@ -404,8 +467,10 @@ UI — a video page needs none of it.
   and it keeps every row a plain link that works without JavaScript.
 - **No HLS/DASH, playlists, subtitles or watch history.** Each would need
   transcoding, extra storage or state this app does not have.
-- **No search across folders.** There is no index, by design.
+- **No search across folders or buckets.** There is no index, and one listing
+  covers one bucket at one prefix, by design.
 - **No CI wiring.** `.github/workflows/quality.yml` still runs `s3-browser` only;
-  `npm run verify` plus `npm run test:e2e` are the gate for this app.
+  `npm run verify`, `npm run test:e2e` and `npm run test:browser` are the gate for
+  this app.
 - **Live-bucket playback is not verified by this build.** The e2e and the browser
   check use the mock; run the manual checklist against the real bucket.

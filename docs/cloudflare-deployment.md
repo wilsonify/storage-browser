@@ -116,14 +116,42 @@ cp wrangler.example.jsonc wrangler.jsonc
 
 | Var | What to set |
 | --- | --- |
-| `VIDEO_BROWSER_BUCKET` | Bucket the UI opens. Required. |
-| `ALLOWED_BUCKETS` | Comma-separated allow-list string; empty exposes every bucket the key can reach. |
+| `BUCKETS` | The only bucket setting: `alias=bucket,alias=bucket`. Required. It is also the allow-list, so a bucket that is not listed cannot be read. |
+| `DEFAULT_BUCKET_ALIAS` | Alias the bare URL opens. Defaults to the first entry in `BUCKETS`; must be one of its aliases. |
 | `AWS_REGION` | S3 region. Default `us-east-1`. |
 | `S3_ENDPOINT` | Optional S3-compatible endpoint; path-style requests are used when set. |
 | `PAGE_SIZE` | Videos per page; default 24, clamped to 6..120. |
 | `PRESIGN_TTL_SECONDS` | Playback/download URL lifetime; default 3600, clamped to 60..604800. |
 | `ACCESS_TEAM_DOMAIN` | Access team domain. Empty fails closed with `503`. |
 | `ACCESS_AUD` | This Worker's Access AUD tag. Empty fails closed. |
+
+#### Video Browser: several buckets in one deployment
+
+One Worker serves every bucket in `BUCKETS`, for example:
+
+
+
+| Request | Bucket opened |
+| --- | --- |
+| `/browse` | the default alias |
+| `/browse?b=mov` | the `mov` alias |
+
+- Links carry `b=` only for a non-default alias. Folder links, breadcrumbs, the
+  pager and prev/next stay in the bucket in view.
+- Switching bucket keeps the folder, filter and sort and drops the cursor: a
+  cursor from one bucket is meaningless in another.
+- An unknown or malformed alias is a `400`. A malformed `BUCKETS` value
+  (duplicate alias, duplicate bucket, empty entry, default alias not listed) is a
+  `503` and no page is served. Neither case falls back to another bucket.
+- Pages show the alias label (`Tele`, `Mov`), never the bucket name.
+- The IAM key needs `s3:ListBucket` on each listed bucket and `s3:GetObject` on
+  `<bucket>/*`.
+
+One hostname means **one Access application and one AUD** for all of these
+buckets. Adding a bucket is a `BUCKETS` change and a redeploy, not a second
+Access application.
+
+
 
 ## 2. Deploy once and set AWS secrets
 
@@ -186,7 +214,9 @@ Repeat for **each Worker**:
 Each hostname needs its **own Access application and AUD**. An AUD is bound to one
 application, so Photo Browser's AUD cannot be reused for Audio Browser, Video
 Browser or S3 Browser. The team domain can be shared. Both values are public
-identifiers, not secrets; leaving either empty keeps the Worker closed.
+identifiers, not secrets; leaving either empty keeps the Worker closed. One
+application covers everything on its hostname: adding a bucket to Video
+Browser's `BUCKETS` does not need a new application.
 
 > **Why the Worker verifies the token too.** Access only guards the routes it is
 > attached to. Preview URLs, a second route, or a future misconfiguration can
@@ -251,10 +281,18 @@ Work through these in order; each step isolates one layer.
    bytes never pass through the Worker. A seek near the end must also work.
 3. Let a video end; the next video on the page loads. At the last video of a page,
    "Continue to the next page" appears and auto-advance follows it.
-4. Signed out, `/browse`, `/video`, `/styles.css` and `/player.js` must return
+4. Use the header switcher. Each alias lists its own bucket, the folder, filter
+   and sort are kept, and the other alias's link is `/browse?b=<alias>`.
+5. Open a stale or edited URL: `?b=nope` must be a `400`, and a key that exists in
+   the other bucket must be a `404` on this one, never a page from the wrong
+   bucket.
+6. Signed out, `/browse`, `/video`, `/styles.css` and `/player.js` must return
    `401` (or the Access login), with no storage request first.
-5. `/api/health` is gated by Access at the edge even though the Worker route skips
-   JWT verification.
+7. `/api/health` skips JWT verification and makes no storage call, so `200`
+   `{"ok":true}` proves the Worker answers — not that S3 reads or playback work.
+   Access still gates the hostname, so an anonymous external request is redirected
+   to the login. This deployment leaves it that way on purpose; add an Access
+   **Bypass** policy on `/api/health` only if an external uptime check needs it.
 
 ## Multi-app isolation
 
@@ -263,7 +301,7 @@ Work through these in order; each step isolates one layer.
 | S3 Browser | `s3-browser` | `S3_BROWSER_BUCKET` | List, read, write, delete on intended buckets | Own application/AUD |
 | Photo Browser | `photo-browser` | `PHOTO_BROWSER_BUCKET` | List + read only | Own application/AUD |
 | Audio Browser | `audio-browser` | `AUDIO_BROWSER_BUCKET` | List + read only | Own application/AUD |
-| Video Browser | `video-browser` | `VIDEO_BROWSER_BUCKET` | List + read only | Own application/AUD |
+| Video Browser | `video-browser` | `BUCKETS` (alias map) | List + read only, on each listed bucket | Own application/AUD |
 
 The apps may point at the same bucket and different prefixes, or at separate
 buckets. Prefer separate buckets or prefixes and separate IAM keys: a bug or a
@@ -361,6 +399,8 @@ harness; Photo Browser also rejects the benchmark entry.
 | `503 Authentication is not available` | `ACCESS_TEAM_DOMAIN` / `ACCESS_AUD` empty or wrong, or JWKS unreachable | Set both vars and redeploy; the team domain is `<team>.cloudflareaccess.com` |
 | `503 Object storage is not configured` | AWS secrets missing | Step 2 |
 | `403` from S3 | IAM policy too narrow, wrong region, or bucket outside the allow-list | Check the policy and `AWS_REGION` |
+| `400 Invalid bucket` | The URL names a bucket alias that `BUCKETS` does not define | Use an alias from `BUCKETS`, or drop `?b=` for the default |
+| `503` "bucket configuration is not valid" | `BUCKETS` or `DEFAULT_BUCKET_ALIAS` is malformed | Use `alias=bucket` pairs, unique aliases and buckets, and a default that is listed |
 | Photo, Audio or Video assets return `401` | Expected: assets are authenticated through the Worker | Sign in; this is not a static-hosting bug |
 | S3 Browser operations vanish | Non-durable module-local queue | Known limitation |
 | S3 Browser rejects a local-file drop | Hosted Workers cannot read your filesystem | Use local/desktop S3 Browser |

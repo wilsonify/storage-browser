@@ -1,6 +1,6 @@
 # Costs and limits
 
-The design goal is the same for all three apps: **Cloudflare hosting costs $0
+The design goal is the same for all five apps: **Cloudflare hosting costs $0
 within documented free allowances; AWS S3 is the only expected bill.**
 
 Figures below were checked against Cloudflare's documentation in November 2026.
@@ -17,7 +17,7 @@ money-sensitive decision.
 | Cloudflare Workers Logs | $0 within the free allowance; see the pricing note below |
 | AWS S3 storage | Paid — normal S3 rates |
 | AWS S3 requests | Paid — including requests the Workers make |
-| AWS data transfer out of S3 | Paid by AWS pricing; Cloudflare does not charge egress |
+| AWS data transfer out of S3 | Paid by AWS pricing; Cloudflare does not charge egress. Video egress is far larger than photo or audio egress |
 | Database, Cloudflare Queue, KV, R2, Durable Objects | **$0 — not used by any app** |
 
 Sources:
@@ -37,9 +37,9 @@ Sources:
 | CPU time | 10 ms per request | Waiting on S3 does not count; SigV4 signing and XML parsing do |
 | Subrequests | 50 per invocation | Bounds how many objects one operation or page can touch |
 | Memory | 128 MB per isolate | Not a practical constraint for these apps |
-| Worker script size | 64 MiB uncompressed | All three bundles are well under 1 MiB |
-| Static asset files | 20,000 per version, 25 MiB each | S3 Browser publishes a handful; Photo/Audio serve their assets through the Worker |
-| Workers per account | 100 | Three at most here |
+| Worker script size | 64 MiB uncompressed | All five bundles are well under 1 MiB |
+| Static asset files | 20,000 per version, 25 MiB each | S3 Browser publishes a handful; Photo, Audio and Video serve their assets through the Worker |
+| Workers per account | 100 | Five at most here |
 | Log events | 0.5 GB/day ingestion, 7-day retention | Since 1 December 2026; see the pricing note |
 
 ### The free plan fails, it does not bill
@@ -54,14 +54,14 @@ choose a paid plan or product.
 
 ## Per-app profile
 
-| | S3 Browser | Photo Browser | Audio Browser |
-| --- | --- | --- | --- |
-| **Bundle** | Well under 1 MiB | Well under 1 MiB | Well under 1 MiB |
-| **Polls while open?** | Yes — `/api/operations` every 1.2 s | No | No |
-| **Page requests** | One per listing mutation; downloads stream through the Worker | One per page, plus one per authenticated CSS/JS asset | One per page, plus one per authenticated CSS/JS asset |
-| **Media requests** | Through the Worker | Direct browser → S3 via presigned URLs | Direct browser → S3 via presigned URLs |
-| **Static assets** | Served as free Workers static assets | Served through the Worker after auth, so each counts | Served through the Worker after auth, so each counts |
-| **Subrequest style** | One per object operation | 1 per browse page (5 with a filter), 3 per photo page; self-capped at 30 | 1 per browse; 0 or 1 per play (playlist mode), plus playlist reads |
+| | S3 Browser | Photo Browser | Audio Browser | Video Browser |
+| --- | --- | --- | --- | --- |
+| **Bundle** | Well under 1 MiB | Well under 1 MiB | Well under 1 MiB | Well under 1 MiB |
+| **Polls while open?** | Yes — `/api/operations` every 1.2 s | No | No | No |
+| **Page requests** | One per listing mutation; downloads stream through the Worker | One per page, plus one per authenticated CSS/JS asset | One per page, plus one per authenticated CSS/JS asset | One per page, plus one per authenticated CSS/JS asset |
+| **Media requests** | Through the Worker | Direct browser → S3 via presigned URLs | Direct browser → S3 via presigned URLs | Direct browser → S3 via presigned URLs, with range requests |
+| **Static assets** | Served as free Workers static assets | Served through the Worker after auth, so each counts | Served through the Worker after auth, so each counts | Served through the Worker after auth, so each counts |
+| **Subrequest style** | One per object operation | 1 per browse page (5 with a filter), 3 per photo page; self-capped at 30 | 1 per browse; 0 or 1 per play (playlist mode), plus playlist reads | 1 per browse page; 1 `HEAD` plus up to 5 listing pages per video page |
 
 Bundle sizes change with dependencies and code; run `npm run check:deploy` in
 each app for the current size.
@@ -97,6 +97,17 @@ small playlist reads when it shows entry counts. A track page is one request plu
 the page's assets. Each list play is one `/api/play` request; a playlist play adds
 one bounded playlist read. Audio bytes and range requests go directly to S3. A
 retry after a dead URL makes a second request, not a stream through the Worker.
+
+### Video Browser
+
+There is no polling. A browse page is one listing request: up to five when the page
+must skip non-video objects or apply a filter. A video page is one request plus up
+to five listing reads, then two local signatures. Playback, seeking and download
+bytes go directly from the browser to S3.
+
+Video costs far more in bytes than photo or audio, because each viewing transfers
+the whole file from S3. The Worker request count stays small; the AWS
+data-transfer line is the one to watch.
 
 ## Subrequest budgets
 
@@ -137,13 +148,23 @@ The Worker caps itself at 30 subrequests per invocation.
 | `GET /api/play` | 0 without `playlist`; 1 with it | Playlist mode re-reads and validates membership |
 | Audio bytes | 0 Worker subrequests | Browser ↔ S3 directly |
 
+### Video Browser
+
+| Route | Subrequests | Notes |
+| --- | --- | --- |
+| `GET /browse` | 1, up to 5 | More when non-video objects are skipped or a filter is applied |
+| `GET /video` | 1 `HEAD` plus up to 5 listing pages | The listing finds previous/next and the page boundary |
+| `GET /api/health` | 0 | |
+| Playback and download bytes | 0 Worker subrequests | Browser ↔ S3 directly, with range requests |
+
 ## CPU
 
 10 ms per invocation is the risk worth watching. The AWS SDK signs each request
 and parses XML; a 1,000-key listing is the heaviest S3 Browser request. Photo
 Browser measured its custom presigner at about 1 ms for 48 tiles in workerd, versus
 about 9 ms for the SDK presigner, which is why the custom signer ships. Audio
-Browser uses the same custom-presigner approach for playback URLs. Production CPU
+Browser and Video Browser use the same custom-presigner approach. Video Browser
+signs two URLs per video page, so presigning stays cheap there too. Production CPU
 per request is not measured for any app in this repository.
 
 ## Workers Logs pricing note
@@ -205,6 +226,12 @@ Audio Browser:
 - [ ] Tracks are not left retrying in a loop; one play is one `/api/play` request
 - [ ] Playlists stay small enough for the bounded read (64 KiB, 500 entries)
 
+Video Browser:
+
+- [ ] Videos are watched, not embedded in a page that reloads in a loop
+- [ ] `PRESIGN_TTL_SECONDS` covers the longest video people are expected to watch
+- [ ] The largest videos are acceptable in the AWS data-transfer estimate
+
 ## Estimating your own usage
 
 Rough daily request count for S3 Browser:
@@ -216,7 +243,7 @@ requests/day ≈ (minutes with a tab open × 50) + (folders browsed × pages) + 
 A one-hour session with a tab open is about 3,000 poll requests plus a few dozen
 real ones. Leaving a tab open around the clock is what gets near the ceiling.
 
-For Photo and Audio Browser, count page views plus authenticated asset requests;
-image and audio bytes go directly to S3 and do not consume Worker requests. Check
-actual usage in the Cloudflare dashboard under each Worker's metrics (requests and
-CPU time per day).
+For Photo, Audio and Video Browser, count page views plus authenticated asset
+requests; media bytes go directly to S3 and do not consume Worker requests. Video
+Browser's cost is in the bytes, not in the requests. Check actual usage in the
+Cloudflare dashboard under each Worker's metrics (requests and CPU time per day).

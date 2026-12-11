@@ -1,10 +1,10 @@
 # Cloudflare deployment (admins)
 
-A complete runbook for putting any of the four browsers on Cloudflare's free
+A complete runbook for putting any of the five browsers on Cloudflare's free
 plan, privately, behind Cloudflare Access. Budget about 20 minutes per Worker.
 
 The apps are **independent Workers** with independent hostnames, Access
-applications and bucket settings. Deploy one, two, three or all four; deploying
+applications and bucket settings. Deploy one, several or all five; deploying
 one does not deploy the others.
 
 | App | Worker entry | Public assets | Config template | Deploy command |
@@ -36,7 +36,7 @@ modes.
 | A domain | **Not required** — `workers.dev` is enough and supports one-click Access |
 
 You do **not** need a database, KV namespace, R2 bucket, Durable Object,
-Cloudflare Queue service, container or custom domain for any of the four.
+Cloudflare Queue service, container or custom domain for any of the five.
 
 ## 1. Configure the Worker
 
@@ -129,7 +129,14 @@ cp wrangler.example.jsonc wrangler.jsonc
 
 One Worker serves every bucket in `BUCKETS`, for example:
 
+```jsonc
+"vars": {
+  "BUCKETS": "tele=064592191516-tele,mov=064592191516-mov",
+  "DEFAULT_BUCKET_ALIAS": "tele"
+}
+```
 
+One URL then selects an alias:
 
 | Request | Bucket opened |
 | --- | --- |
@@ -149,9 +156,10 @@ One Worker serves every bucket in `BUCKETS`, for example:
 
 One hostname means **one Access application and one AUD** for all of these
 buckets. Adding a bucket is a `BUCKETS` change and a redeploy, not a second
-Access application.
-
-
+Access application. Every alias is served by the same Worker, so there is nothing
+else to deploy. An earlier second Worker, `video-browser-mov`, served one bucket
+on its own hostname; it is deleted and its host returns `404`. Ignore any AUD
+that belonged to it.
 
 ## 2. Deploy once and set AWS secrets
 
@@ -192,7 +200,7 @@ Use a dedicated IAM user per app: read/write for S3 Browser, read-only for Photo
 Audio and Video. Secrets are never sent to the browser or embedded in assets.
 Rotating a key takes effect when you run `wrangler secret put` again.
 
-The Worker names become `https://<name>.<subdomain>.workers.dev`. Keep the four
+The Worker names become `https://<name>.<subdomain>.workers.dev`. Keep the five
 names distinct.
 
 ## 3. Put Cloudflare Access in front
@@ -401,6 +409,7 @@ harness; Photo Browser also rejects the benchmark entry.
 | `403` from S3 | IAM policy too narrow, wrong region, or bucket outside the allow-list | Check the policy and `AWS_REGION` |
 | `400 Invalid bucket` | The URL names a bucket alias that `BUCKETS` does not define | Use an alias from `BUCKETS`, or drop `?b=` for the default |
 | `503` "bucket configuration is not valid" | `BUCKETS` or `DEFAULT_BUCKET_ALIAS` is malformed | Use `alias=bucket` pairs, unique aliases and buckets, and a default that is listed |
+| One alias works, another returns `400` | The URL names an alias that `BUCKETS` does not define, or a deploy uploaded an older `BUCKETS` value | Compare `BUCKETS` with the URL and redeploy; confirm the live value in the Cloudflare dashboard |
 | Photo, Audio or Video assets return `401` | Expected: assets are authenticated through the Worker | Sign in; this is not a static-hosting bug |
 | S3 Browser operations vanish | Non-durable module-local queue | Known limitation |
 | S3 Browser rejects a local-file drop | Hosted Workers cannot read your filesystem | Use local/desktop S3 Browser |

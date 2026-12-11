@@ -3,12 +3,16 @@
 This guide is for someone who has been given access to one or more of the
 browsers. You do not need AWS keys, a Cloudflare account, or anything installed.
 
-Your admin gives you a URL for each app you can use. The three apps are separate
-deployments with separate hostnames, so bookmark each one you need.
+Your admin gives you a URL for each app you can use. Each app is a separate
+deployment with its own hostname, so bookmark each one you need. One URL can
+serve more than one bucket: Video Browser, for example, opens its default bucket
+and offers a switcher for the others.
 
 - [S3 Browser](#s3-browser) — manage files
 - [Photo Browser](#photo-browser) — view photos
 - [Audio Browser](#audio-browser) — listen to MP3s and playlists
+- [Video Browser](#video-browser) — watch videos
+- [Document Browser](#document-browser) — find documents in a catalogue
 
 ## Signing in
 
@@ -251,6 +255,110 @@ section; open one to see its queue and play it in file order.
 - The first three playlists on a folder page have their entry counts read; the
   rest say "Entry count unavailable".
 
+## Video Browser
+
+Video Browser is a read-only video browser and player. It is hosted only. One
+deployment can serve several buckets, and a **bucket switcher** in the header
+moves between them.
+
+### Browse
+
+The root page lists folders. Open one to see its videos with size and
+modification date, a breadcrumb trail and a pager.
+
+| Action | How |
+| --- | --- |
+| Open a folder | Click its name |
+| Go back up | Click a folder in the breadcrumb trail |
+| Move to another bucket | The switcher in the header |
+| Filter this folder | Type in **Filter filenames**, then press **Apply** |
+| Sort | Pick **Name**, **Modified** or **Size**, then press **Apply** |
+| Move through pages | **Next page**, or **First page** to start again |
+
+The page prints "Bucket:" with the alias you are in. It shows the alias label,
+such as `Tele` or `Mov`, never the S3 bucket name.
+
+Filtering and sorting apply to the videos examined for the current page, never to
+the whole folder. A request reads at most five listing pages, and a filtered
+request examines at most 1,000 objects. The page states the bound it used, so a
+short result says why it is short.
+
+Objects that are not playable video are counted ("Not shown: 2 objects that are
+not playable video"). A video that is not on this page may be on the next one.
+
+### Buckets and aliases
+
+Each bucket has a short alias. The URL carries the alias only for a bucket that
+is not the default: `/browse` is the default bucket, `/browse?b=mov` is the `mov`
+bucket.
+
+- Switching bucket keeps the folder, the filter and the sort.
+- An alias this deployment does not define is a `400` page. It never opens a
+  different bucket.
+- A video that exists only in another bucket is a `404` here. You cannot reach
+  another bucket by editing the URL.
+- A bookmark of `/browse` follows the default bucket when the admin changes it. A
+  bookmark with `?b=` keeps pointing at that bucket.
+
+### Play and seek
+
+Open a video to get its own page and a native player. Playback and seeking go
+straight from your browser to S3 through a short-lived signed link, so no video
+byte passes through the app server. Seeking works in both directions, including
+near the end of a long file.
+
+When a video ends, the next video on the page starts. At the last video of a
+page, **Continue to the next page** loads the next listing page and playback
+follows it. The page also has **Previous video**, **Next video** and **Back to the
+folder** links.
+
+The page prints when its signed link expires (one hour by default). Playback that
+already buffered keeps going. A seek after expiry fails, and the player then
+shows the expiry and a **Reload and resume** button. That button signs a new link
+and puts you back at the same position.
+
+A video the browser cannot decode shows a message that names both likely causes:
+an unsupported codec, or a link that object storage refused. Use **Download the
+video**, try another browser, or reload for a new link.
+
+### What it plays
+
+The extension decides whether an object is listed as video:
+
+| Extension | Plays when |
+| --- | --- |
+| `.mp4`, `.m4v` | The browser supports H.264 video with AAC audio. This is the safest choice. |
+| `.webm` | The browser supports VP8 or VP9. |
+| `.ogv` | The browser supports Theora. This has the least support. |
+
+Other containers (`.mov`, `.mkv`, `.avi`) are counted as not playable and can
+only be downloaded. The app does not read the codec inside the file, so a video
+with a listed extension can still fail to play.
+
+### Download
+
+**Download the video** saves the original file. The download link is a separate
+signed link, so nothing is re-encoded or rewritten.
+
+### Limits
+
+- No thumbnails or posters. The player shows the first frame after it reads the
+  file header.
+- No HLS or DASH, no subtitles, no playlists and no watch history.
+- No uploads, deletes, moves or renames. The app never writes to S3.
+- Sorting and filtering are page-scoped; there is no search across folders.
+- A temporary AWS key can end before the signed link does, so a `403` before the
+  printed expiry is possible. Reload for a new link.
+- An MP4 without its index at the front ("faststart") can start slowly. The app
+  cannot change the file.
+
+## Document Browser
+
+Document Browser is a read-only catalogue of a document archive. It keeps its own
+index in a Cloudflare D1 database, so it can filter, tag and annotate documents
+without listing the bucket on every request. Its full guide, including the inbox,
+tags and notes, is the [Document Browser README](../document-browser/README.md).
+
 ## Troubleshooting
 
 | Symptom | Likely cause | Who can fix it |
@@ -264,11 +372,15 @@ section; open one to see its queue and play it in file order.
 | Photo tile shows "no preview" | The object is denied or deleted; the listing does not check every object up front | Admin or bucket owner |
 | Audio seek stops working after a while | The presigned URL expired; reload the page | You; admin can raise the TTL |
 | An audio playlist entry reports it is no longer available | The playlist changed and that exact entry is no longer a member; choose another entry | Playlist owner |
+| Video returns `400 Bad Request` for a bucket alias | The URL has `?b=` with an alias this deployment does not define | Use an alias the page shows, or remove `?b=` for the default bucket |
+| A video link returns `404` | The video is in another bucket, or it was moved or deleted | Use the bucket switcher to look in the other bucket |
+| Video stops and offers **Reload and resume** | The signed playback link expired; playback that already buffered still works | Click **Reload and resume** |
+| Video says it "could not be played" | The browser does not support the file's codec, or object storage refused the link | Use the download link, try another browser, or reload for a new link |
 | `Error 1027` | The deployment's daily free request allowance is exhausted | Admin; wait for the UTC reset |
 
 ## Close your tabs
 
 The hosted S3 Browser polls while a tab is open and is the only app that does so.
 Closing tabs when you finish keeps the deployment inside its free request
-allowance. Photo and Audio Browser do not poll; they make requests as you navigate
-and play.
+allowance. Photo, Audio and Video Browser do not poll; they make requests as you
+navigate and play.

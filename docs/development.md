@@ -1,6 +1,6 @@
 # Development
 
-How to run, test and change the four browsers. Each app is a standalone npm
+How to run, test and change the five browsers. Each app is a standalone npm
 package; there is no shared workspace, build step for the UI, or frontend
 framework.
 
@@ -46,6 +46,7 @@ Run these from the app directory.
 | Worker-side tests | `npm run test:cloudflare` | included in `npm test` | included in `npm test` | included in `npm test` |
 | Coverage gate | `npm run test:coverage` | `npm run test:coverage` | `npm run test:coverage` | `npm run test:coverage` |
 | End-to-end | — (Worker tests are the closest equivalent) | `npm run test:e2e` | `npm run test:e2e` | `npm run test:e2e` |
+| Headless browser check | — | — | — | `npm run test:browser` |
 | Syntax check | `npm run check:syntax` | `npm run check:syntax` | `npm run check:syntax` | `npm run check:syntax` |
 | Deploy dry run | `npm run check:deploy` | `npm run check:deploy` | `npm run check:deploy` | `npm run check:deploy` |
 | Full local gate | `npm run verify` | `npm run verify` | `npm run verify` | `npm run verify` |
@@ -56,6 +57,10 @@ Run these from the app directory.
 `verify` runs syntax, the coverage gate and a real Wrangler bundle dry run. For
 S3 Browser it also runs `audit:prod`. Photo, Audio and Video Browser require
 `npm run test:e2e` separately for the full gate.
+
+Audio and Video Browser's `npm run deploy` runs `wrangler deploy --keep-vars`.
+Photo Browser's deploy does not pass the flag, so its config must carry the real
+values.
 
 ## Local development
 
@@ -93,9 +98,9 @@ not add a development bypass.
 
 ### Photo Browser, Audio Browser and Video Browser
 
-All three are hosted-only Workers. The production entry authenticates every
-request except `/api/health`, so local work uses a separate, loopback-only entry
-point:
+Photo, Audio and Video Browser are hosted-only Workers. The production entry
+authenticates every request except `/api/health`, so local work uses a separate,
+loopback-only entry point:
 
 ```bash
 cd photo-browser            # or audio-browser, video-browser
@@ -121,7 +126,7 @@ not contain long-lived credentials.
 
 ### Shared authentication
 
-All four Workers verify the `Cf-Access-Jwt-Assertion` header. The full check
+All five Workers verify the `Cf-Access-Jwt-Assertion` header. The full check
 list, key-cache behaviour and fail-closed rules are documented once in the
 [security model](security.md#layer-2-worker-jwt-verification); treat that as the
 canonical description.
@@ -189,12 +194,14 @@ Browser ──► Access ──► Worker (HTML, auth, listing, presigning) ─�
 ```
 
 Routes are server-rendered: `/`, `/browse`, `/video`, the three static assets and
-`/api/health`. A video page is one `HEAD` plus a bounded listing scan, then two
-WebCrypto signatures: one playback URL carrying the container's type, one
-download URL carrying an attachment disposition. Playback and seeking go straight
-to S3, so no video byte passes through the Worker and there is no `/api/play`
-route. `public/player.js` adds auto-advance and the expiry message; its rules live
-in `public/player-state.mjs` so they are unit-tested.
+`/api/health`. `BUCKETS` is the alias map and the only allow-list, `?b=<alias>`
+selects the bucket, and the header switcher links to each alias. A video page is
+one `HEAD` plus a bounded listing scan, then two WebCrypto signatures: one
+playback URL carrying the container's type, one download URL carrying an
+attachment disposition. Playback and seeking go straight to S3, so no video
+byte passes through the Worker and there is no `/api/play` route.
+`public/player.js` adds auto-advance and the expiry message; its rules live in
+`public/player-state.mjs` so they are unit-tested.
 
 ## Adding and changing code
 
@@ -235,7 +242,7 @@ App-specific habits:
 | --- | --- | --- |
 | S3 Browser | `npm test` | Full discovery: local server, operations, Worker, auth |
 | | `npm run test:cloudflare` | Worker-side suites: auth, routes, operations, adapter |
-| | `npm run test:coverage` | Scope A at 80/80/80 in `docs/qa/coverage-policy.md` |
+| | `npm run test:coverage` | Scope A at 80/80/80, printed by `scripts/coverage.mjs` every run |
 | | `npm run check:deploy` | Real Wrangler bundle dry run |
 | | `npm run verify` | Syntax + coverage + bundle + production audit |
 | | `npm run sonar:check` | Optional Sonar gate; needs `SONAR_TOKEN` and a server |
@@ -246,8 +253,9 @@ App-specific habits:
 | Audio Browser | `npm test` | Unit suites, including auth, playlists and paging |
 | | `npm run test:e2e` | Real Worker in workerd against a SigV4-verifying mock S3 |
 | | `npm run verify` | Syntax + coverage + bundle dry run |
-| Video Browser | `npm test` | Unit suites, including auth, paging, navigation and player rules |
-| | `npm run test:e2e` | Real Worker in workerd against a SigV4-verifying mock S3, including the range matrix |
+| Video Browser | `npm test` | Unit suites, including auth, the bucket map, paging, navigation and player rules |
+| | `npm run test:e2e` | Real Worker in workerd against a SigV4-verifying mock S3: two buckets, isolation, the range matrix |
+| | `npm run test:browser` | Headless Chrome: decode, play, seek, resume and the bucket switcher |
 | | `npm run verify` | Syntax + coverage + bundle dry run |
 
 Everything runs offline. RSA keys are generated per run, the JWKS endpoint is
@@ -256,11 +264,15 @@ keyset semantics. The Photo, Audio and Video e2e suites recompute SigV4
 themselves, so a broken presigned URL fails the run. Passing tests prove behaviour, not that a live
 Access tenant, IAM policy or bucket is configured correctly.
 
+Video Browser's `test:e2e` and `test:browser` both write the generated
+`wrangler.e2e.jsonc`, so run them one at a time.
+
 `.github/workflows/quality.yml` currently runs only the S3 Browser gate, on Node 22
 and 24; the optional Sonar job is S3-specific. Photo, Audio and Video Browser have
-no CI wiring, so run `npm run verify` and `npm run test:e2e` locally. The
-[`docs/qa/`](qa/quality-gates.md) policy, coverage and test-strategy documents
-describe S3 Browser's quality process; the other apps have their own gates.
+no CI wiring, so run `npm run verify`, `npm run test:e2e` and (for Video)
+`npm run test:browser` locally. S3 Browser's coverage scope and thresholds live in
+[`scripts/coverage.mjs`](../s3-browser/scripts/coverage.mjs), which prints them on
+every run; the other apps keep their own local gates.
 
 ## Packaging and other run modes (S3 Browser only)
 
@@ -314,5 +326,3 @@ Each app's README has the complete limitations and security notes.
   IAM and the e2e matrix.
 - [Video Browser README](../video-browser/README.md) — video page, container and
   codec caveats, expiry recovery, IAM and the range matrix.
-- [Photo Browser architecture](photo-browser/ARCHITECTURE.md),
-  [plan](photo-browser/PLAN.md) and [security](photo-browser/SECURITY.md).

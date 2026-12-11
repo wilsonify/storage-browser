@@ -11,6 +11,7 @@
     "check:syntax": "node scripts/check-syntax.mjs",
     "check:deploy": "node scripts/check-deploy.mjs",
     "test:e2e": "node scripts/e2e.mjs",
+    "test:browser": "node scripts/browser-e2e.mjs",
     "audit:prod": "npm audit --omit=dev",
     "verify": "npm run check:syntax && npm run test:coverage && npm run check:deploy",
     "dev": "wrangler dev --local --config wrangler.dev.jsonc",

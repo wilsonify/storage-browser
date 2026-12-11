@@ -31,7 +31,15 @@ import { explainFailure, resumeTarget } from "./player-state.mjs";
   // A signed link that expires mid-video makes the next range request fail. The
   // page already names the expiry; this explains the failure and offers a fresh
   // link at the same position.
-  video.addEventListener("error", () => {
+  video.addEventListener("error", reportFailure);
+
+  // A media element can fail before this module runs — a bad container or codec
+  // reports its error as soon as metadata is read, which can be earlier than a
+  // deferred module script. The listener above would never see that one, so an
+  // error that already exists is explained once, here.
+  if (video.error) reportFailure();
+
+  function reportFailure() {
     const result = explainFailure({
       now: Date.now(),
       expiresAt,
@@ -61,7 +69,7 @@ import { explainFailure, resumeTarget } from "./player-state.mjs";
         window.location.reload();
       };
     }
-  });
+  }
 
   /**
    * "Reload and resume" lands on the same page with `#t=<seconds>`. The fragment

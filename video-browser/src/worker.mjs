@@ -19,10 +19,10 @@ import {
   SubrequestBudget,
   MAX_KEY_BYTES,
   MAX_SUBREQUESTS_PER_INVOCATION,
-  getDefaultBucket,
   getEndpoint,
   validateObjectKey,
 } from "./s3.mjs";
+import { BucketConfigError, resolveBucketConfig } from "./buckets.mjs";
 import { createPresigner } from "./presign/index.mjs";
 import {
   breadcrumbs,
@@ -36,6 +36,7 @@ import {
   parsePageSize,
   parsePresignTtl,
   parseVideoParams,
+  parseBucketAlias,
   sortVideos,
   videoHref,
 } from "./videos.mjs";
@@ -112,6 +113,22 @@ function logFailure(error) {
 function errorResponse(error) {
   const message = error instanceof Error ? error.message : "";
 
+  // Checked before the message pattern below: a bucket-map problem also starts
+  // with "Invalid bucket", but it is a deployment fault (503), not a bad
+  // request. A request-level alias error never reaches this point as a
+  // BucketConfigError.
+  if (error instanceof BucketConfigError) {
+    // The detail stays in the log: a malformed map can name buckets, and the
+    // page must never echo a bucket name or a credential setting.
+    logFailure(error);
+    return errorPage({
+      status: 503,
+      title: "Object storage is not configured",
+      message: "The bucket configuration for this deployment is not valid.",
+      hint: "Set BUCKETS to a list of alias=bucket pairs and DEFAULT_BUCKET_ALIAS to one of those aliases.",
+    });
+  }
+
   if (/^Invalid (bucket|key|cursor|prefix)/.test(message) || /^Bucket .* is not allowed/.test(message)) {
     return errorPage({
       status: 400,
@@ -136,7 +153,7 @@ function errorResponse(error) {
       status: 503,
       title: "Object storage is not configured",
       message: "This deployment has no working S3 credentials or bucket setting.",
-      hint: "Set VIDEO_BROWSER_BUCKET, AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY for the Worker.",
+      hint: "Set BUCKETS, AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY for the Worker.",
     });
   }
 
@@ -166,9 +183,8 @@ function errorResponse(error) {
   });
 }
 
-function defaultPresignerFactory(env) {
-  const bucket = getDefaultBucket(env);
-  if (!bucket) throw new MissingStorageConfigError("No bucket is configured. Set VIDEO_BROWSER_BUCKET.");
+function defaultPresignerFactory(env, bucket) {
+  if (!bucket) throw new MissingStorageConfigError("No bucket is configured. Set BUCKETS.");
   return createPresigner({
     bucket,
     region: env.AWS_REGION || "us-east-1",
@@ -219,16 +235,52 @@ async function authorize(request, env, authenticateCaller) {
   };
 }
 
+/**
+ * The bucket this request is scoped to. The map is resolved first, so a broken
+ * `BUCKETS` value fails closed with 503 and an unknown alias is a 400 — in both
+ * cases before any credentials or S3 client exist.
+ */
+function resolveScope(env, alias) {
+  const config = resolveBucketConfig(env);
+  const chosen = alias || config.defaultAlias;
+  const entry = config.byAlias.get(chosen);
+  if (!entry) throw new Error(`Invalid bucket: ${chosen} is not configured for this deployment`);
+  return { config, entry };
+}
+
+/** Bucket switch links: same folder, filter and sort, a fresh listing. */
+function bucketLinks(config, currentAlias, params) {
+  if (config.entries.length < 2) return [];
+  return config.entries.map((entry) => ({
+    label: entry.label,
+    href: browseHref({
+      bucket: entry.alias === config.defaultAlias ? "" : entry.alias,
+      prefix: params.prefix,
+      q: params.q,
+      sort: params.sort,
+      order: params.order,
+    }),
+    current: entry.alias === currentAlias,
+  }));
+}
+
+/** The alias written into a link: the default one stays out of the URL. */
+function aliasParam(config, alias) {
+  return alias === config.defaultAlias ? "" : alias;
+}
+
 async function renderBrowse({ env, url, getAdapter }) {
   const pageSize = parsePageSize(env.PAGE_SIZE);
   const params = parseBrowseParams(url.searchParams, { pageSize });
 
   // Validation above runs before any credential or storage object exists, so a
   // malformed request never constructs an S3 client.
+  const { config, entry } = resolveScope(env, params.bucket);
+  const bucketAlias = aliasParam(config, entry.alias);
   const adapter = getAdapter();
   const budget = new SubrequestBudget(MAX_SUBREQUESTS_PER_INVOCATION);
   const page = await collectVideos({
-    listPage: (args) => adapter.listPage(args),
+    listPage: (args) => adapter.listPage({ ...args, bucket: entry.bucket }),
     prefix: params.prefix,
     cursor: params.cursor,
     q: params.q,
@@ -242,7 +294,7 @@ async function renderBrowse({ env, url, getAdapter }) {
     title: file.name,
     name: file.name,
     key: file.key,
-    href: videoHref(file.key, params),
+    href: videoHref(file.key, { ...params, bucket: bucketAlias }),
     sizeLabel: formatBytes(file.size),
     dateLabel: formatShortDate(file.modified),
     modifiedLabel: formatTimestamp(file.modified),
@@ -250,26 +302,31 @@ async function renderBrowse({ env, url, getAdapter }) {
 
   const folderName = params.prefix ? params.prefix.replace(/\/$/, "").split("/").pop() : "";
   const hasActiveParams = Boolean(params.cursor || params.q) || params.sort !== "name" || params.order !== "asc";
-
   return {
     title: folderName || "All videos",
+    bucketLabel: entry.label,
+    buckets: bucketLinks(config, entry.alias, params),
+    // A crumb, a folder link and Reset start a clean listing of another level:
+    // they carry the bucket and the prefix only, never the current cursor,
+    // filter, sort or page size.
     crumbs: breadcrumbs(params.prefix).map((crumb) => ({
       label: crumb.label,
-      href: browseHref({ prefix: crumb.prefix }),
+      href: browseHref({ bucket: bucketAlias, prefix: crumb.prefix }),
     })),
     toolbar: {
+      bucket: bucketAlias,
       prefix: params.prefix,
       q: params.q,
       sort: params.sort,
       order: params.order,
-      resetHref: hasActiveParams ? browseHref({ prefix: params.prefix }) : null,
+      resetHref: hasActiveParams ? browseHref({ bucket: bucketAlias, prefix: params.prefix }) : null,
     },
     notice: describeBrowseNotice(page, {
       sort: params.sort,
       order: params.order,
       q: params.q,
     }),
-    folders: page.folders.map((folder) => ({ name: folder.name, href: browseHref({ prefix: folder.prefix }) })),
+    folders: page.folders.map((folder) => ({ name: folder.name, href: browseHref({ bucket: bucketAlias, prefix: folder.prefix }) })),
     videos,
     emptyMessage: page.filtered
       ? "No videos matched this filter in the objects examined."
@@ -281,6 +338,7 @@ async function renderBrowse({ env, url, getAdapter }) {
     nextHref:
       page.hasMore && page.nextCursor
         ? browseHref({
+            bucket: bucketAlias,
             prefix: params.prefix,
             cursor: page.nextCursor,
             q: params.q,
@@ -290,10 +348,8 @@ async function renderBrowse({ env, url, getAdapter }) {
         : null,
     // "First page" resets the keyset cursor. Without a cursor it would link to
     // the page you are already on, so it is not rendered at all.
-    firstHref: params.cursor
-      ? browseHref({ prefix: params.prefix, q: params.q, sort: params.sort, order: params.order })
-      : null,
-    clearHref: page.filtered ? browseHref({ prefix: params.prefix, sort: params.sort, order: params.order }) : null,
+    firstHref: params.cursor ? browseHref({ bucket: bucketAlias, prefix: params.prefix, q: params.q, sort: params.sort, order: params.order }) : null,
+    clearHref: page.filtered ? browseHref({ bucket: bucketAlias, prefix: params.prefix, sort: params.sort, order: params.order }) : null,
     filtered: page.filtered,
   };
 }
@@ -313,6 +369,9 @@ async function renderVideo({ env, url, getAdapter, getPresigner, now }) {
     throw new Error("Invalid key: the object key is too long");
   }
 
+  const { config, entry } = resolveScope(env, params.bucket);
+  const bucketAlias = aliasParam(config, entry.alias);
+  const scoped = { ...params, bucket: bucketAlias };
   const adapter = getAdapter();
   const budget = new SubrequestBudget(MAX_SUBREQUESTS_PER_INVOCATION);
 
@@ -321,7 +380,7 @@ async function renderVideo({ env, url, getAdapter, getPresigner, now }) {
   // read, and no download link. Nothing is invented for it.
   let head;
   try {
-    head = await adapter.headObject(null, key, budget);
+    head = await adapter.headObject(entry.bucket, key, budget);
   } catch (error) {
     const denied = error?.$metadata?.httpStatusCode;
     if (denied !== 403 && denied !== 401) throw error;
@@ -349,7 +408,7 @@ async function renderVideo({ env, url, getAdapter, getPresigner, now }) {
   let listing = null;
   if (!head.inaccessible) {
     const page = await collectVideos({
-      listPage: (args) => adapter.listPage(args),
+      listPage: (args) => adapter.listPage({ ...args, bucket: entry.bucket }),
       prefix: params.prefix,
       cursor: params.cursor,
       q: params.q,
@@ -367,7 +426,7 @@ async function renderVideo({ env, url, getAdapter, getPresigner, now }) {
   let playUrl = null;
   let downloadUrl = null;
   if (!head.inaccessible) {
-    const presigner = getPresigner();
+    const presigner = getPresigner(entry.bucket);
     // The playback URL asks for the container's type, because a bucket often
     // stores a video as application/octet-stream and some browsers then refuse
     // it. The download URL is signed separately: an attachment disposition only.
@@ -399,13 +458,15 @@ async function renderVideo({ env, url, getAdapter, getPresigner, now }) {
   }
 
   const html = renderVideoPage({
+    bucketLabel: entry.label,
+    buckets: bucketLinks(config, entry.alias, params),
     crumbs: breadcrumbs(params.prefix).map((crumb) => ({
       label: crumb.label,
-      href: browseHref({ prefix: crumb.prefix }),
+      href: browseHref({ bucket: bucketAlias, prefix: crumb.prefix }),
     })),
     title: displayTitle(name),
     name,
-    backHref: browseHref({ prefix: params.prefix, cursor: params.cursor, q: params.q, sort: params.sort, order: params.order, pageSize: params.pageSize }),
+    backHref: browseHref({ ...scoped, prefix: params.prefix, cursor: params.cursor, q: params.q, sort: params.sort, order: params.order, pageSize: params.pageSize }),
     positionLabel: head.inaccessible
       ? "This object could not be read, so its position on this page is unknown."
       : index >= 0
@@ -419,13 +480,14 @@ async function renderVideo({ env, url, getAdapter, getPresigner, now }) {
     expiresAtLabel: formatTimestamp(expiresAt),
     expiresAtIso: expiresAt.toISOString(),
     downloadUrl,
-    prevHref: index > 0 ? videoHref(siblings[index - 1].key, params) : null,
-    nextHref: index >= 0 && index < siblings.length - 1 ? videoHref(siblings[index + 1].key, params) : null,
+    prevHref: index > 0 ? videoHref(siblings[index - 1].key, scoped) : null,
+    nextHref: index >= 0 && index < siblings.length - 1 ? videoHref(siblings[index + 1].key, scoped) : null,
     // Playback should not dead-end just because this is the last video of the
     // page: point at the next page, keeping the folder, filter, sort and order.
     continueHref:
       index >= 0 && index === siblings.length - 1 && listing?.hasMore && listing.nextCursor
         ? browseHref({
+            bucket: bucketAlias,
             prefix: params.prefix,
             cursor: listing.nextCursor,
             q: params.q,
@@ -491,7 +553,13 @@ export function createHandler({
     }
 
     const getAdapter = () => createAdapter(env);
-    const getPresigner = () => presignerFactory(env);
+    // One presigner per bucket per request: a two-bucket page must never sign a
+    // key for the bucket the visitor is not looking at.
+    const presigners = new Map();
+    const getPresigner = (bucket) => {
+      if (!presigners.has(bucket)) presigners.set(bucket, presignerFactory(env, bucket));
+      return presigners.get(bucket);
+    };
 
     if (path === "/video") {
       const rendered = await renderVideo({ env, url, getAdapter, getPresigner, now });

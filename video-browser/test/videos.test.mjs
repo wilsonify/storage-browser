@@ -18,6 +18,7 @@ import {
   parsePageSize,
   parsePresignTtl,
   parseSort,
+  parseBucketAlias,
   parseVideoParams,
   sortVideos,
   videoHref,
@@ -88,6 +89,7 @@ test("browse parameters normalize the prefix and validate the cursor", () => {
     new URLSearchParams({ prefix: "/screen/act-1/", after: "screen/act-1/b.mp4", q: " b ", sort: "size", order: "desc" }),
   );
   assert.deepEqual(params, {
+    bucket: "",
     prefix: "screen/act-1/",
     cursor: "screen/act-1/b.mp4",
     q: "b",
@@ -112,6 +114,7 @@ test("video parameters keep the page size that produced the listing", () => {
   assert.equal(params.sort, "size");
 
   assert.throws(() => parseVideoParams(new URLSearchParams({ key: "../etc/passwd" })), /Invalid key/);
+  assert.equal(parseVideoParams(new URLSearchParams({ key: "screen/a.mp4", b: "mov" })).bucket, "mov");
   assert.throws(() => parseVideoParams(new URLSearchParams({ key: "/screen/a.mp4" })), /Invalid key/, "a leading slash is not a bucket-root path");
   assert.throws(() => parseVideoParams(new URLSearchParams({ key: "screen/../secret.mp4" })), /Invalid key/);
   assert.throws(() => parseVideoParams(new URLSearchParams({})), /Invalid key/);
@@ -237,6 +240,37 @@ test("a filter skips subfolders but keeps every folder-free listing page", async
 });
 
 /* ----------------------------------------------------------------- href --- */
+
+test("a bucket alias is read from the URL and checked for shape", () => {
+  assert.equal(parseBucketAlias(null), "");
+  assert.equal(parseBucketAlias(undefined), "");
+  assert.equal(parseBucketAlias(""), "");
+  assert.equal(parseBucketAlias("  "), "");
+  assert.equal(parseBucketAlias(" tele "), "tele");
+  assert.equal(parseBucketAlias("mov"), "mov");
+  assert.equal(parseBucketAlias("a-b"), "a-b");
+
+  assert.throws(() => parseBucketAlias("MOV"), /Invalid bucket: MOV/);
+  assert.throws(() => parseBucketAlias("mov/evil"), /Invalid bucket/);
+  assert.throws(() => parseBucketAlias("a b"), /Invalid bucket/);
+  assert.throws(() => parseBucketAlias("a".repeat(25)), /Invalid bucket/);
+});
+
+test("browse parameters carry the chosen bucket alias", () => {
+  assert.equal(parseBrowseParams(new URLSearchParams({})).bucket, "");
+  assert.equal(parseBrowseParams(new URLSearchParams({ b: "mov" })).bucket, "mov");
+  assert.throws(() => parseBrowseParams(new URLSearchParams({ b: "MOV" })), /Invalid bucket/);
+});
+
+test("the bucket alias is written into links only when it is not the default", () => {
+  assert.equal(browseHref({ bucket: "", prefix: "screen/" }), "/browse?prefix=screen%2F");
+  assert.equal(browseHref({ bucket: "mov", prefix: "screen/" }), "/browse?b=mov&prefix=screen%2F");
+  assert.equal(videoHref("screen/a.mp4", { bucket: "mov" }), "/video?key=screen%2Fa.mp4&b=mov");
+  assert.equal(
+    videoHref("screen/a.mp4", { bucket: "mov", prefix: "screen/", sort: "size", order: "desc" }),
+    "/video?key=screen%2Fa.mp4&b=mov&prefix=screen%2F&sort=size&order=desc",
+  );
+});
 
 test("browse links keep the folder, filter, sort and order", () => {
   assert.equal(browseHref(), "/browse");

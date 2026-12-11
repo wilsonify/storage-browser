@@ -13,9 +13,10 @@
 //     object, and an unsatisfiable range
 //
 // What is substituted:
-//   * S3 itself (scripts/mock-s3.mjs): ListObjectsV2 with a delimiter,
-//     HeadObject, ranged GetObject, response overrides, a denied object, and
-//     signature expiry
+//   * S3 itself (scripts/mock-s3.mjs): two buckets served by one endpoint,
+//     ListObjectsV2 with a delimiter, HeadObject, ranged GetObject, response
+//     overrides, a denied object, and signature expiry. Every answer names the
+//     bucket that was read, so a cross-bucket read cannot pass unnoticed.
 //   * the Access JWT (`src/dev-entry.mjs` wraps the same `createHandler` as
 //     `src/worker.mjs`; authentication is the only replaced seam, because
 //     production verification requires a real Access tenant over HTTPS)
@@ -31,7 +32,9 @@ import { MOCK_ACCESS_KEY_ID, MOCK_SECRET_ACCESS_KEY, startMockS3 } from "./mock-
 import { createCustomPresigner } from "../src/presign/custom.mjs";
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
-const BUCKET = "video-browser-e2e";
+const TELE_BUCKET = "video-browser-e2e-tele";
+const MOV_BUCKET = "video-browser-e2e-mov";
+const API_BUCKETS = `tele=${TELE_BUCKET},mov=${MOV_BUCKET}`;
 const PAGE_SIZE = 12;
 const BIG_SIZE = 64 * 1024 * 1024;
 const CONFIG_PATH = join(ROOT, "wrangler.e2e.jsonc");
@@ -60,7 +63,7 @@ function webmBytes(size, seed) {
   return bytes;
 }
 
-function fixtures() {
+function teleFixtures() {
   const objects = [];
   let etagCounter = 0;
   const add = (key, size, options = {}) => {
@@ -101,6 +104,33 @@ function fixtures() {
   add("scan/z-needle.mp4", 100);
 
   return objects;
+}
+
+/**
+ * The second bucket. It deliberately repeats folder names (`screen/`, and the
+ * exact key `screen/act-2/01-one.mp4`) and holds one key that exists nowhere
+ * else, so a page that reads the wrong bucket is visible rather than plausible.
+ */
+function movFixtures() {
+  const make = (key, size, options = {}) => ({
+    key,
+    bytes: options.bytes ?? (key.endsWith(".webm") ? webmBytes(size, 3) : mp4Bytes(size, 5)),
+    contentType: options.contentType ?? "video/mp4",
+    modified: options.modified ?? Date.parse("2024-07-01T00:00:00.000Z"),
+    userMetadata: options.userMetadata ?? {},
+    denied: false,
+    etag: `"etag-mov-${size}"`,
+  });
+
+  return [
+    make("films/only-in-mov.mp4", 1500),
+    make("films/second-mov.mp4", 800),
+    make("screen/act-1/09-mov-only.mp4", 900),
+    make("screen/act-1/notes.txt", 20, { contentType: "text/plain" }),
+    // Same key as the tele bucket, different size: a leaked listing would show
+    // the wrong number of bytes.
+    make("screen/act-2/01-one.mp4", 4321),
+  ];
 }
 
 /* --------------------------------------------------------------- process ---- */
@@ -174,8 +204,10 @@ const videoTitles = (html) => [...html.matchAll(/class="video-title" title="[^"]
 
 /* -------------------------------------------------------------------- run --- */
 
-const objects = fixtures();
-const mock = await startMockS3({ bucket: BUCKET, objects, log: (line) => console.log(`        [mock] ${line}`) });
+const mock = await startMockS3({
+  buckets: { [TELE_BUCKET]: teleFixtures(), [MOV_BUCKET]: movFixtures() },
+  log: (line) => console.log(`        [mock] ${line}`),
+});
 const statsSnapshot = () => ({
   head: mock.stats.head,
   get: mock.stats.get,
@@ -194,8 +226,8 @@ const config = {
   alias: { "@aws-sdk/xml-builder": "@aws-sdk/xml-builder/dist-cjs/index.js" },
   assets: { directory: "./public", binding: "ASSETS", run_worker_first: true },
   vars: {
-    VIDEO_BROWSER_BUCKET: BUCKET,
-    ALLOWED_BUCKETS: BUCKET,
+    BUCKETS: API_BUCKETS,
+    DEFAULT_BUCKET_ALIAS: "tele",
     AWS_REGION: "us-east-1",
     AWS_ACCESS_KEY_ID: MOCK_ACCESS_KEY_ID,
     AWS_SECRET_ACCESS_KEY: MOCK_SECRET_ACCESS_KEY,
@@ -434,7 +466,7 @@ try {
   check("the playback URL is presigned", (play.searchParams.get("X-Amz-Signature") || "").length === 64, playUrl);
   check("the playback URL asks for the container type", play.searchParams.get("response-content-type") === "video/mp4", String(play.searchParams.get("response-content-type")));
   check("the playback URL is not an attachment", play.searchParams.get("response-content-disposition") === null);
-  check("the playback URL names the page's key", play.pathname === `/${BUCKET}/screen/act-1/01-intro.mp4`, play.pathname);
+  check("the playback URL names the page's key", play.pathname === `/${TELE_BUCKET}/screen/act-1/01-intro.mp4`, play.pathname);
   check(
     "the download URL is an attachment",
     /^attachment; filename="01-intro\.mp4"$/.test(download.searchParams.get("response-content-disposition") || ""),
@@ -482,7 +514,7 @@ try {
 
   /* --- expired link ------------------------------------------------------ */
   const expiredPresigner = createCustomPresigner({
-    bucket: BUCKET,
+    bucket: TELE_BUCKET,
     region: "us-east-1",
     credentials: { accessKeyId: MOCK_ACCESS_KEY_ID, secretAccessKey: MOCK_SECRET_ACCESS_KEY },
     endpoint: mock.origin,
@@ -531,6 +563,110 @@ try {
   const traversal = await page("/video?key=..%2F..%2Fetc%2Fpasswd");
   check("a traversal key is a 400", traversal.status === 400, `status ${traversal.status}`);
   check("a traversal key never reaches storage", JSON.stringify(statsSnapshot()) === JSON.stringify(beforeTraversal));
+
+  /* --- two buckets ------------------------------------------------------- */
+  console.log("buckets");
+  const requestsSince = (index) => mock.stats.requests.slice(index);
+
+  const defaultRoot = await page("/browse");
+  check(
+    "the default page lists the default bucket only",
+    /prefix=bulk%2F/.test(defaultRoot.html) && !/prefix=films%2F/.test(defaultRoot.html),
+    "the other bucket's folder appeared on the default page",
+  );
+  check(
+    "the switcher marks the current bucket and links the other one",
+    /<a class="bucket" href="\/browse" aria-current="page">Tele<\/a>/.test(defaultRoot.html) &&
+      /<a class="bucket" href="\/browse\?b=mov">Mov<\/a>/.test(defaultRoot.html),
+    firstMatch(defaultRoot.html, /<nav class="bucket-switch"[\s\S]*?<\/nav>/) || "no switcher",
+  );
+
+  const movRoot = await page("/browse?b=mov");
+  check(
+    "the mov page lists the mov bucket only",
+    movRoot.status === 200 && /prefix=films%2F/.test(movRoot.html) && !/prefix=bulk%2F/.test(movRoot.html),
+    `status ${movRoot.status}`,
+  );
+
+  const movAlpha = await page("/browse?b=mov&prefix=screen%2Fact-1%2F");
+  check(
+    "the same folder shows that bucket's own files",
+    JSON.stringify(videoTitles(movAlpha.html)) === JSON.stringify(["09-mov-only.mp4"]),
+    JSON.stringify(videoTitles(movAlpha.html)),
+  );
+
+  const teleAlpha = await page("/browse?prefix=screen%2Fact-1%2F");
+  check("the default bucket folder does not show the mov file", !/09-mov-only\.mp4/.test(teleAlpha.html));
+
+  const bucketPrefix = await page("/browse?prefix=screen%2F");
+  check(
+    "a folder page carries the bucket into the switch link and keeps the folder",
+    /<a class="bucket" href="\/browse\?b=mov&amp;prefix=screen%2F">Mov<\/a>/.test(bucketPrefix.html),
+    firstMatch(bucketPrefix.html, /<nav class="bucket-switch"[\s\S]*?<\/nav>/) || "no switcher",
+  );
+
+  const beforeMovVideo = mock.stats.requests.length;
+  const movVideo = await page("/video?key=films%2Fonly-in-mov.mp4&prefix=films%2F&b=mov");
+  const movUrl = unescapeAttribute(firstMatch(movVideo.html, /<video class="player"[^>]*\ssrc="([^"]+)"/) || "");
+  const movPlay = new URL(movUrl);
+  check(
+    "a mov video page signs a mov URL",
+    movVideo.status === 200 && movPlay.pathname === `/${MOV_BUCKET}/films/only-in-mov.mp4`,
+    movPlay.pathname,
+  );
+  check(
+    "a mov video page reads only the mov bucket",
+    requestsSince(beforeMovVideo).every((entry) => entry.bucket === MOV_BUCKET),
+    JSON.stringify(requestsSince(beforeMovVideo).map((entry) => entry.bucket)),
+  );
+  check(
+    "a mov video page keeps prev/next inside the mov bucket",
+    /<a rel="next" href="\/video\?key=films%2Fsecond-mov\.mp4&amp;b=mov&amp;prefix=films%2F&amp;size=12">Next video<\/a>/.test(movVideo.html),
+    firstMatch(movVideo.html, /<a rel="next"[^>]*>/) || "no next link",
+  );
+
+  const beforeCross = mock.stats.requests.length;
+  const cross = await page("/video?key=films%2Fonly-in-mov.mp4");
+  check("a mov-only key on the default bucket is a 404", cross.status === 404, `status ${cross.status}`);
+  check("a mov-only key signs nothing", !/X-Amz-Signature/.test(cross.html));
+  check(
+    "a mov-only key never reaches the mov bucket",
+    requestsSince(beforeCross).every((entry) => entry.bucket === TELE_BUCKET),
+    JSON.stringify(requestsSince(beforeCross).map((entry) => entry.bucket)),
+  );
+
+  const beforeBadAlias = mock.stats.requests.length;
+  const unknownAlias = await page("/browse?b=nope");
+  const uppercaseAlias = await page("/browse?b=MOV");
+  check("an unknown bucket alias is a 400", unknownAlias.status === 400, `status ${unknownAlias.status}`);
+  check("an uppercase alias is a 400", uppercaseAlias.status === 400, `status ${uppercaseAlias.status}`);
+  check(
+    "a bad alias reaches no storage at all",
+    mock.stats.requests.length === beforeBadAlias,
+    `${mock.stats.requests.length - beforeBadAlias} storage requests`,
+  );
+
+  const paged = await page("/browse?prefix=bulk%2F&after=bulk%2F12.mp4");
+  check(
+    "switching bucket keeps the folder and drops the cursor",
+    /<a class="bucket" href="\/browse\?b=mov&amp;prefix=bulk%2F">Mov<\/a>/.test(paged.html),
+    firstMatch(paged.html, /<nav class="bucket-switch"[\s\S]*?<\/nav>/) || "no switcher",
+  );
+
+  const beforeMovRange = mock.stats.requests.length;
+  const movRange = await ranged(movUrl, "bytes=100-199");
+  check("a ranged read of a mov URL answers 206", movRange.status === 206, `status ${movRange.status}`);
+  check("a mov range returns the asked bytes", movRange.bytes.length === 100, `${movRange.bytes.length} bytes`);
+  check(
+    "a mov range reads the mov bucket",
+    requestsSince(beforeMovRange).length === 1 && requestsSince(beforeMovRange)[0].bucket === MOV_BUCKET,
+    JSON.stringify(requestsSince(beforeMovRange)),
+  );
+  check(
+    "both buckets were read during the run",
+    mock.stats.buckets[TELE_BUCKET] > 0 && mock.stats.buckets[MOV_BUCKET] > 0,
+    JSON.stringify(mock.stats.buckets),
+  );
 
   /* --- signature verification ------------------------------------------- */
   check(

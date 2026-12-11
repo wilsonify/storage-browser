@@ -64,10 +64,28 @@ export function parseFilter(value) {
   return String(value).trim().slice(0, MAX_FILTER_LENGTH);
 }
 
+const BUCKET_ALIAS_PATTERN = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/;
+
+/**
+ * The bucket alias from `?b=`. Only the shape is checked here: whether the
+ * alias is configured for this deployment is the bucket map's question, asked
+ * before any storage client exists. An unknown alias is a 400, never a fallback.
+ */
+export function parseBucketAlias(value) {
+  if (value === null || value === undefined) return "";
+  const alias = String(value).trim();
+  if (!alias) return "";
+  if (alias.length > 24 || !BUCKET_ALIAS_PATTERN.test(alias)) {
+    throw new Error(`Invalid bucket: ${alias}`);
+  }
+  return alias;
+}
+
 export function parseBrowseParams(searchParams, { pageSize = DEFAULT_PAGE_SIZE } = {}) {
   const prefix = sanitizePrefix(searchParams.get("prefix") || "");
   const cursorRaw = searchParams.get("after") || "";
   return {
+    bucket: parseBucketAlias(searchParams.get("b")),
     prefix,
     cursor: cursorRaw ? validateCursor(cursorRaw, prefix) : "",
     q: parseFilter(searchParams.get("q")),
@@ -89,6 +107,7 @@ export function parseVideoParams(searchParams, { pageSize = DEFAULT_PAGE_SIZE } 
   if (rawKey.startsWith("/")) throw new Error(`Invalid key: ${rawKey}`);
   return {
     key: normalizeKey(rawKey),
+    bucket: parseBucketAlias(searchParams.get("b")),
     prefix,
     cursor: cursorRaw ? validateCursor(cursorRaw, prefix) : "",
     q: parseFilter(searchParams.get("q")),
@@ -244,6 +263,9 @@ export function breadcrumbs(prefix) {
 }
 
 function appendCommonParams(searchParams, params) {
+  // The bucket alias is written only when it is not the default one, so a
+  // bookmark of the default bucket keeps working after the default changes.
+  if (params.bucket) searchParams.set("b", params.bucket);
   if (params.prefix) searchParams.set("prefix", params.prefix);
   if (params.cursor) searchParams.set("after", params.cursor);
   if (params.q) searchParams.set("q", params.q);

@@ -9,8 +9,8 @@ export function baseEnv(overrides = {}) {
   return {
     ACCESS_TEAM_DOMAIN: "team.cloudflareaccess.com",
     ACCESS_AUD: "aud-tag",
-    VIDEO_BROWSER_BUCKET: BUCKET,
-    ALLOWED_BUCKETS: BUCKET,
+    BUCKETS: `test=${BUCKET}`,
+    DEFAULT_BUCKET_ALIAS: "test",
     AWS_ACCESS_KEY_ID: "test-key-id",
     AWS_SECRET_ACCESS_KEY: "test-secret-key",
     AWS_REGION: "us-east-1",
@@ -36,10 +36,14 @@ export function authenticatedAs(claims = null) {
   return async () => ({ ok: true, claims: resolved });
 }
 
-/** Records presigner calls and returns an unmistakably fake, absolute S3 URL. */
-export function createFakePresigner() {
+/**
+ * Records presigner calls and returns an unmistakably fake, absolute S3 URL.
+ * The bucket is part of the URL, so a test can see which bucket was signed for.
+ */
+export function createFakePresigner(bucket = BUCKET) {
   const calls = [];
   return {
+    bucket,
     calls,
     async presignGet(key, options = {}) {
       calls.push({ key, ...options });
@@ -48,7 +52,7 @@ export function createFakePresigner() {
       if (options.responseContentType) params.set("response-content-type", options.responseContentType);
       if (options.responseContentDisposition) params.set("response-content-disposition", options.responseContentDisposition);
       const suffix = params.size ? `&${params.toString()}` : "";
-      return `https://${BUCKET}.s3.us-east-1.amazonaws.com/${encoded}?X-Amz-Signature=fake-${calls.length}${suffix}`;
+      return `https://${bucket}.s3.us-east-1.amazonaws.com/${encoded}?X-Amz-Signature=fake-${calls.length}${suffix}`;
     },
   };
 }

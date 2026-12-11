@@ -224,6 +224,8 @@ test("a filter reports matches out of what it examined, and offers to clear", as
   assert.match(html, /Matched 0 of 2 examined objects for “zzz”/);
   assert.match(html, /No videos matched this filter in the objects examined\./);
   assert.match(html, /<a class="button" href="\/browse\?prefix=screen%2Fact-2%2F">Clear filter<\/a>/);
+  // Reset must return to the plain listing of this folder. If this assertion
+  // fails with `…&q=zzz`, src/worker.mjs is carrying the filter into resetHref.
   assert.match(html, /<a class="reset" href="\/browse\?prefix=screen%2Fact-2%2F">Reset<\/a>/);
 });
 
@@ -282,7 +284,7 @@ test("missing storage configuration is a 503 that names what to set", async () =
 
   const html = await response.text();
   assert.match(html, /Object storage is not configured/);
-  assert.match(html, /Set VIDEO_BROWSER_BUCKET, AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY/);
+  assert.match(html, /Set BUCKETS, AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY/);
 });
 
 test("an exhausted subrequest budget is a 503, not a half page", async () => {
@@ -674,4 +676,224 @@ test("an unreadable object page has no player but still links back", async () =>
   assert.match(html, /Back to the folder/);
   assert.match(html, /<a href="\/browse">All videos<\/a>/);
   assert.match(html, /<a href="\/browse\?prefix=screen%2F">screen<\/a>/);
+});
+
+/* ------------------------------------------------ two buckets, one Worker --- */
+
+const TELE_BUCKET = "tele-bucket";
+const MOV_BUCKET = "mov-bucket";
+
+const TELE_OBJECTS = [
+  videoObject("screen/act-1/01-tele.mp4", { size: 2048 }),
+  videoObject("screen/act-1/02-tele.webm", { size: 4096 }),
+];
+const MOV_OBJECTS = [
+  videoObject("screen/act-1/01-mov.mp4", { size: 512 }),
+  videoObject("films/only-in-mov.mp4", { size: 999 }),
+];
+
+function mergedEnv(overrides = {}) {
+  return baseEnv({
+    BUCKETS: `tele=${TELE_BUCKET},mov=${MOV_BUCKET}`,
+    DEFAULT_BUCKET_ALIAS: "tele",
+    ...overrides,
+  });
+}
+
+/**
+ * A two-bucket deployment: the adapter routes on the bucket name it is given and
+ * the ledger records every call, so a test can prove which bucket was touched.
+ */
+function buildMerged({ now = Date.now, env = mergedEnv(), buckets } = {}) {
+  const tele = createMemoryS3({ objects: TELE_OBJECTS });
+  const mov = createMemoryS3({ objects: MOV_OBJECTS });
+  const ledger = [];
+  const presigners = new Map();
+
+  const pick = (bucket) => (bucket === MOV_BUCKET ? mov : tele);
+  const worker = createHandler({
+    createAdapter: () => ({
+      async listPage(args) {
+        ledger.push({ type: "listPage", bucket: args.bucket });
+        return pick(args.bucket).listPage(args);
+      },
+      async headObject(bucket, key, budget) {
+        ledger.push({ type: "headObject", bucket });
+        return pick(bucket).headObject(bucket, key, budget);
+      },
+    }),
+    authenticate: authenticatedAs(),
+    presignerFactory: (_env, bucket) => {
+      if (!presigners.has(bucket)) presigners.set(bucket, createFakePresigner(bucket));
+      return presigners.get(bucket);
+    },
+    now,
+  });
+
+  // `buckets` is accepted only so a caller can hand in a broken map to the same
+  // harness; it is otherwise unused.
+  void buckets;
+  return { worker, env, ledger, presigners };
+}
+
+const signedBucket = (presigners, bucket) => presigners.get(bucket)?.bucket ?? null;
+
+test("the bare URL lists only the default bucket", async () => {
+  const { worker, env, ledger } = buildMerged();
+  const html = await (await call(worker, "/browse?prefix=screen%2Fact-1%2F", { env })).text();
+
+  assert.match(html, /01-tele\.mp4/);
+  assert.match(html, /02-tele\.webm/);
+  assert.ok(!/only-in-mov|01-mov\.mp4/.test(html), "the other bucket's objects must not appear");
+  assert.deepEqual([...new Set(ledger.map((entry) => entry.bucket))], [TELE_BUCKET]);
+  assert.match(html, /<p class="bucket-scope">Bucket: <strong>Tele<\/strong><\/p>/);
+  assert.ok(!html.includes(TELE_BUCKET), "the bucket name itself is never rendered");
+});
+
+test("the switcher offers both buckets and marks the current one", async () => {
+  const { worker, env } = buildMerged();
+  const html = await (await call(worker, "/browse", { env })).text();
+
+  assert.match(html, /<nav class="bucket-switch" aria-label="Buckets">/);
+  assert.match(html, /<a class="bucket" href="\/browse" aria-current="page">Tele<\/a>/);
+  assert.match(html, /<a class="bucket" href="\/browse\?b=mov">Mov<\/a>/);
+});
+
+test("a folder page switches bucket without losing the folder", async () => {
+  const { worker, env } = buildMerged();
+  const html = await (await call(worker, "/browse?prefix=screen%2Fact-1%2F&sort=size", { env })).text();
+
+  assert.match(html, /<a class="bucket" href="\/browse\?prefix=screen%2Fact-1%2F&amp;sort=size" aria-current="page">Tele<\/a>/);
+  assert.match(html, /<a class="bucket" href="\/browse\?b=mov&amp;prefix=screen%2Fact-1%2F&amp;sort=size">Mov<\/a>/);
+});
+
+test("switching bucket starts a new listing instead of reusing the cursor", async () => {
+  const { worker, env } = buildMerged();
+  const html = await (await call(worker, "/browse?b=mov&after=screen%2Fact-1%2F01-mov.mp4", { env })).text();
+
+  const trim = html.match(/<a class="bucket" href="([^"]+)" aria-current="page">Mov<\/a>/)?.[1];
+  assert.equal(trim, "/browse?b=mov", "the current bucket link drops the cursor too");
+  assert.match(html, /<a class="bucket" href="\/browse">Tele<\/a>/, "the other bucket link carries no cursor at all");
+});
+
+test("?b=mov lists only the mov bucket and keeps the alias in every link", async () => {
+  const { worker, env, ledger } = buildMerged();
+  const html = await (await call(worker, "/browse?b=mov&prefix=screen%2Fact-1%2F", { env })).text();
+
+  assert.match(html, /01-mov\.mp4/);
+  assert.ok(!/01-tele|02-tele/.test(html), "the default bucket's objects must not appear");
+  assert.deepEqual([...new Set(ledger.map((entry) => entry.bucket))], [MOV_BUCKET]);
+  assert.match(html, /<p class="bucket-scope">Bucket: <strong>Mov<\/strong><\/p>/);
+  assert.match(html, /name="b" value="mov"/, "the toolbar carries the alias forward");
+  assert.match(html, /class="video" href="\/video\?key=screen%2Fact-1%2F01-mov\.mp4&amp;b=mov&amp;prefix=screen%2Fact-1%2F"/);
+  assert.match(html, /<a class="bucket" href="\/browse\?b=mov&amp;prefix=screen%2Fact-1%2F" aria-current="page">Mov<\/a>/);
+  assert.ok(!html.includes(MOV_BUCKET));
+});
+
+test("the toolbar carries no alias for the default bucket", async () => {
+  const { worker, env } = buildMerged();
+  const html = await (await call(worker, "/browse?prefix=screen%2Fact-1%2F", { env })).text();
+  const form = html.match(/<form class="toolbar"[\s\S]*?<\/form>/)?.[0] ?? "";
+
+  assert.ok(form.length > 0);
+  assert.ok(!/name="b"/.test(form), "a default-bucket form writes no alias");
+  assert.match(form, /name="prefix" value="screen\/act-1\/"/);
+});
+
+test("an unknown bucket alias is a 400 before storage is touched", async () => {
+  const { worker, env, ledger, presigners } = buildMerged();
+
+  for (const path of ["/browse?b=nope", "/video?key=screen%2Fact-1%2F01-tele.mp4&b=nope", "/browse?b=MOV", "/browse?b=mov/evil"]) {
+    const response = await call(worker, path, { env });
+    assert.equal(response.status, 400, path);
+    assert.match(await response.text(), /Invalid bucket/, path);
+  }
+
+  assert.equal(ledger.length, 0, "no listing and no HEAD may run for an unknown alias");
+  assert.equal(presigners.size, 0, "nothing may be signed for an unknown alias");
+});
+
+test("each broken bucket map fails closed with a 503 before any storage call", async () => {
+  const cases = [
+    ["an alias listed twice", { BUCKETS: `tele=${TELE_BUCKET},tele=${MOV_BUCKET}` }],
+    ["a bucket listed twice", { BUCKETS: `tele=${TELE_BUCKET},mov=${TELE_BUCKET}` }],
+    ["an empty alias", { BUCKETS: `=${TELE_BUCKET},mov=${MOV_BUCKET}` }],
+    ["an empty bucket name", { BUCKETS: `tele=,mov=${MOV_BUCKET}` }],
+    ["an empty entry", { BUCKETS: `tele=${TELE_BUCKET},,mov=${MOV_BUCKET}` }],
+    ["an unparseable bucket name", { BUCKETS: `tele=Bad-Bucket,mov=${MOV_BUCKET}` }],
+    ["a default alias that is not listed", { BUCKETS: `tele=${TELE_BUCKET}`, DEFAULT_BUCKET_ALIAS: "mov" }],
+  ];
+
+  for (const [label, overrides] of cases) {
+    const { worker, ledger, presigners } = buildMerged();
+    const page = await call(worker, "/browse", { env: mergedEnv(overrides) });
+    const video = await call(worker, "/video?key=screen%2Fact-1%2F01-tele.mp4", { env: mergedEnv(overrides) });
+
+    assert.equal(page.status, 503, label);
+    assert.equal(video.status, 503, `${label}: the video route fails closed too`);
+
+    const html = await page.text();
+    assert.match(html, /The bucket configuration for this deployment is not valid/, label);
+    assert.match(html, /Set BUCKETS to a list of alias=bucket pairs/, label);
+    assert.ok(!html.includes(TELE_BUCKET), `${label}: the page must not echo a bucket name`);
+    assert.ok(!html.includes(MOV_BUCKET), `${label}: the page must not echo a bucket name`);
+    assert.equal(ledger.length, 0, `${label}: no S3 client call may run`);
+    assert.equal(presigners.size, 0, `${label}: nothing may be signed`);
+  }
+});
+
+test("a mov video page signs for the mov bucket only", async () => {
+  const clock = () => Date.UTC(2026, 11, 2, 15, 0, 0);
+  const { worker, env, ledger, presigners } = buildMerged({ now: clock });
+  const response = await call(worker, "/video?key=screen%2Fact-1%2F01-mov.mp4&b=mov&prefix=screen%2Fact-1%2F", { env });
+  const html = await response.text();
+
+  assert.equal(response.status, 200);
+  assert.match(html, /src="https:\/\/mov-bucket\.s3\.us-east-1\.amazonaws\.com\/screen\/act-1\/01-mov\.mp4\?X-Amz-Signature=fake-1/);
+  assert.deepEqual([...new Set(ledger.map((entry) => entry.bucket))], [MOV_BUCKET]);
+  assert.deepEqual([...presigners.keys()], [MOV_BUCKET]);
+  assert.equal(signedBucket(presigners, MOV_BUCKET), MOV_BUCKET);
+  assert.match(html, /<a class="video-back" href="\/browse\?b=mov&amp;prefix=screen%2Fact-1%2F">Back to the folder<\/a>/);
+  assert.match(html, /Video 1 of 1 on this page/, "the mov folder holds one video, not the tele two");
+  assert.ok(!/data-next=/.test(html), "the only video of the bucket folder has no next target");
+});
+
+test("a tele video page signs for the tele bucket and writes no alias", async () => {
+  const { worker, env, presigners } = buildMerged();
+  const html = await (await call(worker, "/video?key=screen%2Fact-1%2F01-tele.mp4&prefix=screen%2Fact-1%2F", { env })).text();
+
+  assert.match(html, /src="https:\/\/tele-bucket\.s3\.us-east-1\.amazonaws\.com\//);
+  assert.deepEqual([...presigners.keys()], [TELE_BUCKET]);
+  assert.match(html, /<a class="video-back" href="\/browse\?prefix=screen%2Fact-1%2F">Back to the folder<\/a>/);
+  assert.ok(!/b=tele/.test(html), "the default alias is never written into a link");
+});
+
+test("previous and next stay inside the selected bucket", async () => {
+  const { worker, env } = buildMerged();
+  const html = await (await call(worker, "/video?key=screen%2Fact-1%2F01-mov.mp4&b=mov&prefix=screen%2Fact-1%2F", { env })).text();
+
+  assert.match(html, /Video 1 of 1 on this page/, "the sibling list is the mov folder, not the tele one");
+  assert.ok(!/01-tele|02-tele/.test(html));
+  assert.ok(!/data-next="\/video\?key=screen%2Fact-1%2F02-tele/.test(html));
+});
+
+test("a mov-only key on a tele page is 404 and never signed", async () => {
+  const { worker, env, presigners } = buildMerged();
+  const response = await call(worker, "/video?key=films%2Fonly-in-mov.mp4", { env });
+
+  assert.equal(response.status, 404);
+  assert.match(await response.text(), /Video not found/);
+  assert.equal(presigners.size, 0, "a missing object is never signed");
+});
+
+test("/api/health never names a bucket, a region or a credential", async () => {
+  const { worker, env } = buildMerged();
+  const response = await call(worker, "/api/health", { env });
+  const body = await response.text();
+
+  assert.equal(response.status, 200);
+  assert.deepEqual(JSON.parse(body), { ok: true });
+  for (const secret of [TELE_BUCKET, MOV_BUCKET, "us-east-1", env.AWS_ACCESS_KEY_ID, env.AWS_SECRET_ACCESS_KEY]) {
+    assert.ok(!body.includes(secret), `health must not leak ${secret}`);
+  }
 });

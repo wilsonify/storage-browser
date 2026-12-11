@@ -78,8 +78,8 @@ function baseEnv(overrides = {}) {
     AWS_ACCESS_KEY_ID: "test-key-id",
     AWS_SECRET_ACCESS_KEY: "test-secret-key",
     AWS_REGION: "us-east-1",
-    VIDEO_BROWSER_BUCKET: "my-video-bucket",
-    ALLOWED_BUCKETS: "my-video-bucket",
+    BUCKETS: "tele=my-video-bucket",
+    DEFAULT_BUCKET_ALIAS: "tele",
     ALLOWED_ORIGINS: "",
     ...overrides,
   };

@@ -221,8 +221,24 @@ function listXml({ bucket, prefix, delimiter, startAfter, maxKeys, folders, file
  * Starts the mock. `objects` items are
  * `{ key, bytes, contentType, modified, userMetadata, denied }`.
  */
-export async function startMockS3({ bucket, objects, port = 0, host = "127.0.0.1", log = null }) {
-  const byKey = new Map(objects.map((object) => [object.key, object]));
+/**
+ * Serves one or more buckets from one endpoint. `buckets` maps a bucket name to
+ * its objects. Routing is by the first path segment, exactly as S3 path-style
+ * addressing does, so a request for a bucket the Worker was not configured with
+ * is a 404 rather than a silent read of the wrong data.
+ */
+export async function startMockS3({ buckets, port = 0, host = "127.0.0.1", log = null }) {
+  const names = Object.keys(buckets);
+  if (!names.length) throw new Error("startMockS3 needs at least one bucket");
+  const byBucket = new Map(
+    names.map((name) => [name, new Map(buckets[name].map((object) => [object.key, object]))]),
+  );
+
+  // Requests that passed SigV4 verification, in order. A test can compare this
+  // list before and after a refusal to prove the refusal reached no storage.
+  const requests = [];
+  const perBucket = Object.fromEntries(names.map((name) => [name, 0]));
+
   const stats = {
     list: 0,
     head: 0,
@@ -237,6 +253,8 @@ export async function startMockS3({ bucket, objects, port = 0, host = "127.0.0.1
     headerAuthOk: 0,
     headerAuthBad: 0,
     rejected: [],
+    requests,
+    buckets: perBucket,
   };
 
   const server = createServer((request, response) => {
@@ -270,9 +288,13 @@ export async function startMockS3({ bucket, objects, port = 0, host = "127.0.0.1
 
     const segments = pathname.split("/");
     const requestBucket = decode(segments[1] || "");
-    if (requestBucket !== bucket) return sendXmlError(404, "NoSuchBucket", "Unknown bucket");
+    if (!byBucket.has(requestBucket)) return sendXmlError(404, "NoSuchBucket", "Unknown bucket");
 
     const key = decode(segments.slice(2).join("/"));
+    perBucket[requestBucket] += 1;
+    requests.push({ method, bucket: requestBucket, key });
+    const objects = buckets[requestBucket];
+    const byKey = byBucket.get(requestBucket);
 
     // ListObjectsV2: GET /<bucket>?list-type=2&prefix=...
     if (!key) {
@@ -310,7 +332,7 @@ export async function startMockS3({ bucket, objects, port = 0, host = "127.0.0.1
       return send(
         200,
         listXml({
-          bucket,
+          bucket: requestBucket,
           prefix,
           delimiter,
           startAfter,
@@ -389,7 +411,7 @@ export async function startMockS3({ bucket, objects, port = 0, host = "127.0.0.1
 
   return {
     origin,
-    bucket,
+    buckets: names,
     stats,
     close: () => new Promise((resolve) => server.close(resolve)),
   };

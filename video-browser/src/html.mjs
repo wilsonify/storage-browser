@@ -88,16 +88,33 @@ function breadcrumbNav(crumbs) {
   return `<nav class="crumbs" aria-label="Location"><ol>${items}</ol></nav>`;
 }
 
-function header(crumbs) {
+function bucketSwitcher(buckets) {
+  if (!buckets?.length) return "";
+  const items = buckets
+    .map(
+      (bucket) =>
+        `<li><a class="bucket" href="${escapeHtml(bucket.href)}"${bucket.current ? ' aria-current="page"' : ""}>${escapeHtml(bucket.label)}</a></li>`,
+    )
+    .join("");
+  return `<nav class="bucket-switch" aria-label="Buckets"><ul>${items}</ul></nav>`;
+}
+
+function header({ crumbs = [], buckets = [] } = {}) {
   return `<header class="app-header">
 <div class="header-inner">
 <a class="brand" href="/browse"><span class="brand-mark" aria-hidden="true"></span>Video Browser</a>
+${bucketSwitcher(buckets)}
 ${breadcrumbNav(crumbs)}
 </div>
 </header>`;
 }
 
-function toolbar({ prefix, q, sort, order, resetHref }) {
+function bucketScope(label) {
+  if (!label) return "";
+  return `<p class="bucket-scope">Bucket: <strong>${escapeHtml(label)}</strong></p>`;
+}
+
+function toolbar({ bucket, prefix, q, sort, order, resetHref }) {
   const options = (values, selected) =>
     values
       .map(([value, label]) => `<option value="${escapeHtml(value)}"${value === selected ? " selected" : ""}>${escapeHtml(label)}</option>`)
@@ -106,6 +123,7 @@ function toolbar({ prefix, q, sort, order, resetHref }) {
   // No `after` field: changing the filter or the sort starts a new listing
   // instead of carrying a cursor that belonged to the old order.
   return `<form class="toolbar" method="get" action="/browse" role="search">
+${bucket ? `<input type="hidden" name="b" value="${escapeHtml(bucket)}">` : ""}
 <input type="hidden" name="prefix" value="${escapeHtml(prefix)}">
 <div class="field field-search">
 <label for="filter">Filter filenames</label>
@@ -172,9 +190,10 @@ ${model.nextHref ? `<a class="next" rel="next" href="${escapeHtml(model.nextHref
 }
 
 export function renderBrowsePage(model) {
-  const body = `${header(model.crumbs)}
+  const body = `${header({ crumbs: model.crumbs, buckets: model.buckets })}
 <main id="main">
 <h1 class="page-title">${escapeHtml(model.title)}</h1>
+${bucketScope(model.bucketLabel)}
 ${toolbar(model.toolbar)}
 <p class="notice" role="status">${escapeHtml(model.notice)}</p>
 ${folderSection(model)}
@@ -239,11 +258,12 @@ ${definitionRows(model.objectRows)}
 <p class="muted small">These values come from S3 object metadata, not from the video file.</p>
 </details>`;
 
-  const body = `${header(model.crumbs)}
+  const body = `${header({ crumbs: model.crumbs, buckets: model.buckets })}
 <main class="video-page" id="main">
 <div class="video-layout">
 <section class="video-primary" aria-label="Playback">
 <h1 class="page-title">${escapeHtml(model.title)}</h1>
+${bucketScope(model.bucketLabel)}
 <p class="position muted">${escapeHtml(model.positionLabel)}</p>
 ${player(model)}
 ${actions}
@@ -258,8 +278,8 @@ ${objectSection}
   return layout({ title: model.title, body });
 }
 
-export function renderErrorPage({ status, title, message, hint = "", backHref = "/browse", backLabel = "Back to the videos" }) {
-  const body = `${header([{ label: "All videos", href: "/browse" }])}
+export function renderErrorPage({ status, title, message, hint = "", backHref = "/browse", backLabel = "Back to the videos", buckets = [] }) {
+  const body = `${header({ crumbs: [{ label: "All videos", href: "/browse" }], buckets })}
 <main id="main">
 <h1 class="page-title">${escapeHtml(title)}</h1>
 <p class="notice error">${escapeHtml(message)}</p>
@@ -271,7 +291,7 @@ ${hint ? `<p class="muted">${escapeHtml(hint)}</p>` : ""}
 
 export function renderUnauthorizedPage({ status, message }) {
   const title = status === 503 ? "This deployment is not configured" : "Sign in required";
-  const body = `${header([])}
+  const body = `${header({})}
 <main id="main">
 <h1 class="page-title">${escapeHtml(title)}</h1>
 <p class="notice error">${escapeHtml(message)}</p>

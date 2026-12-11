@@ -13,6 +13,7 @@
 // traversal shapes.
 
 import { HeadObjectCommand, ListObjectsV2Command, S3Client } from "@aws-sdk/client-s3";
+import { resolveBucketConfig, validateBucketName } from "./buckets.mjs";
 import { sanitizePrefix, validateCursor, validateObjectKey } from "./keys.mjs";
 import { createPresigner } from "./presign/index.mjs";
 
@@ -27,6 +28,10 @@ export {
   validateCursor,
   validateObjectKey,
 } from "./keys.mjs";
+
+// The bucket-name rules moved to buckets.mjs, which owns the whole bucket map;
+// re-exported here because every caller already imports the adapter from here.
+export { validateBucketName } from "./buckets.mjs";
 
 // Workers Free allows 50 subrequests per invocation. Requests here never need
 // more than 30, and keeping a lower ceiling makes the bound explicit in tests.
@@ -61,37 +66,6 @@ export class SubrequestBudget {
     this.used += count;
     return true;
   }
-}
-
-export function validateBucketName(value) {
-  if (typeof value !== "string") {
-    throw new Error("Invalid bucket: bucket must be a string");
-  }
-
-  const trimmed = value.trim();
-  if (!trimmed || trimmed !== value || trimmed.includes("/") || trimmed.includes("\\")) {
-    throw new Error(`Invalid bucket: ${value}`);
-  }
-
-  if (!/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/.test(trimmed) && !/^[a-z0-9]$/.test(trimmed)) {
-    throw new Error(`Invalid bucket: ${value}`);
-  }
-
-  return trimmed;
-}
-
-export function parseAllowedBuckets(envValue) {
-  if (!envValue) return null;
-  return envValue
-    .split(",")
-    .map((part) => part.trim())
-    .filter(Boolean)
-    .map((name) => validateBucketName(name));
-}
-
-export function getDefaultBucket(env) {
-  const configured = env.VIDEO_BROWSER_BUCKET || env.DEFAULT_BUCKET || "";
-  return configured ? validateBucketName(configured) : null;
 }
 
 export function getEndpoint(env) {
@@ -237,11 +211,14 @@ export function nextCursorOf(folders, files) {
 
 export class S3Adapter {
   constructor(env, options = {}) {
+    // The bucket map is the only gate: an entry that is not in `BUCKETS` cannot
+    // be listed, read or signed for, whatever the request asks for.
+    this.buckets = options.buckets || resolveBucketConfig(env);
     this.client = options.client || getS3Client(env);
     this.region = env.AWS_REGION || "us-east-1";
     this.endpoint = getEndpoint(env);
-    this.defaultBucket = getDefaultBucket(env);
-    this.allowedBuckets = parseAllowedBuckets(env.ALLOWED_BUCKETS);
+    this.defaultBucket = this.buckets.defaultBucket;
+    this.allowedBuckets = this.buckets.allowed;
     this.credentials = {
       accessKeyId: env.AWS_ACCESS_KEY_ID,
       secretAccessKey: env.AWS_SECRET_ACCESS_KEY,
@@ -280,11 +257,11 @@ export class S3Adapter {
   resolveBucket(bucket) {
     const requested = bucket || this.defaultBucket;
     if (!requested) {
-      throw new MissingStorageConfigError("No bucket is configured. Set VIDEO_BROWSER_BUCKET.");
+      throw new MissingStorageConfigError("No bucket is configured. Set BUCKETS.");
     }
 
     const safeBucket = validateBucketName(requested);
-    if (this.allowedBuckets && !this.allowedBuckets.includes(safeBucket)) {
+    if (!this.allowedBuckets.has(safeBucket)) {
       throw new Error(`Bucket ${safeBucket} is not allowed for this deployment.`);
     }
 

@@ -8,17 +8,16 @@ import {
   MissingStorageConfigError,
   S3Adapter,
   SubrequestBudget,
-  getDefaultBucket,
   getEndpoint,
   getS3Client,
   nextCursorOf,
   normalizeKey,
-  parseAllowedBuckets,
   sanitizePrefix,
   validateBucketName,
   validateCursor,
   validateObjectKey,
 } from "../src/s3.mjs";
+import { BucketConfigError } from "../src/buckets.mjs";
 import { baseEnv } from "./helpers.mjs";
 
 function stubClient(handler) {
@@ -70,16 +69,19 @@ test("a cursor cannot leave the prefix being browsed", () => {
   assert.throws(() => validateCursor(undefined, ""), /missing value/);
 });
 
-test("allowed buckets and the default bucket are parsed, not trusted", () => {
-  assert.equal(parseAllowedBuckets(""), null);
-  assert.equal(parseAllowedBuckets(undefined), null);
-  assert.deepEqual(parseAllowedBuckets(" a , b "), ["a", "b"]);
-  assert.throws(() => parseAllowedBuckets("BAD!"), /Invalid bucket/);
+test("the adapter takes its buckets from the bucket map, not from a separate allow-list", () => {
+  const two = baseEnv({ BUCKETS: "tele=one-bucket,mov=two-bucket", DEFAULT_BUCKET_ALIAS: "mov" });
+  const adapter = new S3Adapter(two, { client: stubClient(() => ({})) });
 
-  assert.equal(getDefaultBucket(baseEnv()), "video-browser-test");
-  assert.equal(getDefaultBucket(baseEnv({ VIDEO_BROWSER_BUCKET: "", DEFAULT_BUCKET: "" })), null);
-  assert.equal(getDefaultBucket(baseEnv({ VIDEO_BROWSER_BUCKET: "", DEFAULT_BUCKET: "legacy-bucket" })), "legacy-bucket");
-  assert.throws(() => getDefaultBucket(baseEnv({ VIDEO_BROWSER_BUCKET: "NOPE" })), /Invalid bucket/);
+  assert.equal(adapter.defaultBucket, "two-bucket", "the configured default is the bare-URL bucket");
+  assert.deepEqual([...adapter.allowedBuckets].sort(), ["one-bucket", "two-bucket"]);
+  assert.equal(adapter.buckets.byAlias.get("tele").bucket, "one-bucket");
+});
+
+test("a broken bucket map fails before a client is built or a request is sent", () => {
+  for (const buckets of ["", "tele", "tele=", "tele=one,tele=two", "tele=BAD!"]) {
+    assert.throws(() => new S3Adapter(baseEnv({ BUCKETS: buckets }), { client: stubClient(() => ({})) }), BucketConfigError, buckets);
+  }
 });
 
 test("the endpoint is optional, trimmed, and empty means AWS", () => {
@@ -150,24 +152,39 @@ test("a listing reports no cursor when S3 says it is done", async () => {
   assert.equal(page.bucket, "video-browser-test");
 });
 
-test("a bucket outside the allow-list is refused before the client is called", async () => {
+test("a bucket outside the map is refused before the client is called", async () => {
   let called = false;
-  const adapter = new S3Adapter(baseEnv({ ALLOWED_BUCKETS: "other-bucket" }), {
+  const adapter = new S3Adapter(baseEnv(), {
     client: stubClient(() => {
       called = true;
       return {};
     }),
   });
 
-  await assert.rejects(() => adapter.listPage({ prefix: "" }), /is not allowed for this deployment/);
+  await assert.rejects(() => adapter.listPage({ bucket: "someone-elses-bucket", prefix: "" }), /is not allowed for this deployment/);
+  await assert.rejects(() => adapter.headObject("someone-elses-bucket", "screen/a.mp4"), /is not allowed for this deployment/);
   assert.equal(called, false, "no request may reach S3 for a refused bucket");
 });
 
-test("a missing bucket setting is a configuration error, not an empty listing", async () => {
-  const adapter = new S3Adapter(baseEnv({ VIDEO_BROWSER_BUCKET: "", ALLOWED_BUCKETS: "" }), {
-    client: stubClient(() => ({})),
+test("the listing bucket is the one the caller named", async () => {
+  const seen = [];
+  const adapter = new S3Adapter(baseEnv({ BUCKETS: "tele=one-bucket,mov=two-bucket", DEFAULT_BUCKET_ALIAS: "tele" }), {
+    client: stubClient((command) => {
+      seen.push(command.input.Bucket);
+      return { CommonPrefixes: [], Contents: [], IsTruncated: false };
+    }),
   });
-  await assert.rejects(() => adapter.listPage({ prefix: "" }), MissingStorageConfigError);
+
+  await adapter.listPage({ bucket: "two-bucket" });
+  await adapter.listPage({});
+  assert.deepEqual(seen, ["two-bucket", "one-bucket"], "no bucket means the configured default");
+});
+
+test("a missing credential is a configuration error, not an empty listing", () => {
+  assert.throws(
+    () => new S3Adapter(baseEnv({ AWS_ACCESS_KEY_ID: "", AWS_SECRET_ACCESS_KEY: "" })),
+    MissingStorageConfigError,
+  );
 });
 
 test("the subrequest budget stops a listing", async () => {

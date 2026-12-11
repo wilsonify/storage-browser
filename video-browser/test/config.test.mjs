@@ -4,6 +4,8 @@ import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { resolveBucketConfig } from "../src/buckets.mjs";
+
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
 function readJsonc(relativePath) {
@@ -51,11 +53,24 @@ test("every Worker variable is a string", () => {
   }
 });
 
-test("the video bucket is its own setting, not the audio one", () => {
-  assert.equal(typeof production.vars.VIDEO_BROWSER_BUCKET, "string");
-  assert.equal(typeof development.vars.VIDEO_BROWSER_BUCKET, "string");
-  assert.equal("AUDIO_BROWSER_BUCKET" in production.vars, false);
-  assert.equal("PHOTO_BROWSER_BUCKET" in production.vars, false);
+test("the bucket map is the only bucket setting", () => {
+  for (const config of [production, development]) {
+    assert.equal(typeof config.vars.BUCKETS, "string");
+    assert.equal(typeof config.vars.DEFAULT_BUCKET_ALIAS, "string");
+    assert.equal("VIDEO_BROWSER_BUCKET" in config.vars, false, "the old single-bucket var is gone");
+    assert.equal("ALLOWED_BUCKETS" in config.vars, false, "the allow-list is derived from BUCKETS");
+    assert.equal("AUDIO_BROWSER_BUCKET" in config.vars, false);
+    assert.equal("PHOTO_BROWSER_BUCKET" in config.vars, false);
+  }
+});
+
+test("the template bucket map parses and its default alias resolves", () => {
+  const parsed = resolveBucketConfig({ BUCKETS: production.vars.BUCKETS, DEFAULT_BUCKET_ALIAS: production.vars.DEFAULT_BUCKET_ALIAS });
+  assert.ok(parsed.entries.length >= 1);
+  assert.ok(parsed.byAlias.has(parsed.defaultAlias));
+
+  const devParsed = resolveBucketConfig({ BUCKETS: development.vars.BUCKETS, DEFAULT_BUCKET_ALIAS: development.vars.DEFAULT_BUCKET_ALIAS });
+  assert.ok(devParsed.byAlias.has(devParsed.defaultAlias));
 });
 
 test("no extra Cloudflare services are configured", () => {
